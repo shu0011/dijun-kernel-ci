@@ -1,0 +1,17 @@
+diff --git a/fs/quota/quota.c b/fs/quota/quota.c
+index de4379a9c..16cabbb9c 100644
+--- a/fs/quota/quota.c
++++ b/fs/quota/quota.c
+@@ -24,6 +24,12 @@
+ #include "compat.h"
+ #include "../internal.h"
+ 
++/*
++ * ABI parity with the stock kernel: keep compat_if_dqblk instantiated as a
++ * value so the type is emitted into BTF.  Never referenced at runtime.
++ */
++static struct compat_if_dqblk __btf_anchor_compat_if_dqblk __attribute__((used));
++
+ static int check_quotactl_permission(struct super_block *sb, int type, int cmd,
+ 				     qid_t id)
+ {

@@ -19,6 +19,10 @@ SRC="$(cd "${SRC:-kernel}" && pwd)"
 KSU_BRANCH="${KSU_BRANCH:-main}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
+# 对齐官方原厂的 f2fs / scsi / quota / pkvm 补丁。必须在 finasu 分流之前执行，
+# 这样 sukisu 与 finasu 两个 variant 都能拿到。
+bash "$HERE/ci/apply_official_features.sh" "$SRC" "$HERE"
+
 # finasu-native：走 LyraVoid/FinaSU 原生内核集成，与下面的 SukiSU 路径互斥。
 if [ "${KSU_VARIANT:-sukisu}" = "finasu" ]; then
     echo "==> [finasu] 使用 FinaSU 原生内核集成（跳过 SukiSU 路径）"

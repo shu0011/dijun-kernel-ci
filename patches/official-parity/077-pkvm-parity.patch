@@ -1,0 +1,64 @@
+diff --git a/arch/arm64/include/asm/kvm_pkvm_module.h b/arch/arm64/include/asm/kvm_pkvm_module.h
+index 63f0c6e99..126d5d57d 100644
+--- a/arch/arm64/include/asm/kvm_pkvm_module.h
++++ b/arch/arm64/include/asm/kvm_pkvm_module.h
+@@ -317,7 +317,7 @@ struct pkvm_module_ops {
+ 	void (*arm_smccc_1_2_smc)(struct arm_smccc_1_2_regs *args,
+ 				  struct arm_smccc_1_2_regs *regs);
+ 	int (*request_hyp_alloc)(void);
+-	ANDROID_KABI_USE(1, int (*host_stage2_set_owned)(u64 pfn, u64 nr_pages, bool owned));
++	ANDROID_KABI_RESERVE(1);
+ 	ANDROID_KABI_RESERVE(2);
+ 	ANDROID_KABI_RESERVE(3);
+ 	ANDROID_KABI_RESERVE(4);
+diff --git a/arch/arm64/kvm/hyp/include/nvhe/pkvm.h b/arch/arm64/kvm/hyp/include/nvhe/pkvm.h
+index c639a6832..772433511 100644
+--- a/arch/arm64/kvm/hyp/include/nvhe/pkvm.h
++++ b/arch/arm64/kvm/hyp/include/nvhe/pkvm.h
+@@ -90,12 +90,6 @@ struct pkvm_hyp_vm {
+ 	 */
+ 	struct pkvm_hyp_vcpu *primary_vcpu;
+ 
+-	/*
+-	 * Set once the guest relinquishes a page in the pvmfw range: pvmfw
+-	 * is never copied into that range again.
+-	 */
+-	bool pvmfw_relinquished;
+-
+ 	unsigned short refcount;
+ 
+ 	hyp_spinlock_t vcpus_lock;
+@@ -188,7 +182,7 @@ static inline bool pkvm_ipa_range_has_pvmfw(struct pkvm_hyp_vm *vm,
+ 	struct kvm_protected_vm *pkvm = &vm->kvm.arch.pkvm;
+ 	u64 pvmfw_load_end = pkvm->pvmfw_load_addr + pvmfw_size;
+ 
+-	if (!pkvm_hyp_vm_has_pvmfw(vm) || vm->pvmfw_relinquished)
++	if (!pkvm_hyp_vm_has_pvmfw(vm))
+ 		return false;
+ 
+ 	return ipa_end > pkvm->pvmfw_load_addr && ipa_start < pvmfw_load_end;
+diff --git a/arch/arm64/kvm/hyp/nvhe/mem_protect.c b/arch/arm64/kvm/hyp/nvhe/mem_protect.c
+index 617cebd1a..455a9aa20 100644
+--- a/arch/arm64/kvm/hyp/nvhe/mem_protect.c
++++ b/arch/arm64/kvm/hyp/nvhe/mem_protect.c
+@@ -585,8 +585,6 @@ int __pkvm_guest_relinquish_to_host(struct pkvm_hyp_vcpu *vcpu,
+ 		goto end;
+ 	}
+ 
+-	if (pkvm_ipa_range_has_pvmfw(vm, ipa, ipa + PAGE_SIZE))
+-		vm->pvmfw_relinquished = true;
+ end:
+ 	guest_unlock_component(vm);
+ 	host_unlock_component();
+diff --git a/arch/arm64/kvm/hyp/nvhe/modules.c b/arch/arm64/kvm/hyp/nvhe/modules.c
+index 9b5dfd864..d0297c142 100644
+--- a/arch/arm64/kvm/hyp/nvhe/modules.c
++++ b/arch/arm64/kvm/hyp/nvhe/modules.c
+@@ -348,7 +348,6 @@ const struct pkvm_module_ops module_ops = {
+ 	.register_guest_accept_module_owned_handler = __register_guest_accept_module_owned_handler,
+ 	.arm_smccc_1_2_smc = nvhe_arm_smccc_1_2_smc,
+ 	.request_hyp_alloc = kvm_iommu_request_hyp_alloc,
+-	.host_stage2_set_owned = module_set_host_page_owned,
+ };
+ 
+ static void *pkvm_module_hyp_va(struct pkvm_el2_module *mod, void *kern_va)
