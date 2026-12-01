@@ -44,17 +44,23 @@ blocks、需要格式转换」的特征。v3/v4 改成了只覆盖 indirect bloc
 - tracepoint 的 `TP_printk` 用 `%lu`：6.18 的 `show_dev_ino` 把 ino 转成
   `unsigned long`，沿用旧版 `%llu` 会触发 `-Werror,-Wformat`。
 
-## 已知的 BTF 残差（非本补丁引入）
+## BTF 对齐情况
 
-BTF 报告仍有 6 类 mismatch 与 4 类 missing，均属原厂定制内核与 AOSP GKI 的源码差异，
-已确认上游（torvalds/linux、aosp-mirror/kernel_common）不存在对应实现，无法通过配置修复：
+`076-btf-parity.patch` 与前面两个补丁一起，把以下原厂 BTF 类型补齐：
 
-- `pkvm_module_ops.__kabi_reserved1`、`pkvm_hyp_vm.refcount`（KABI 保留字段）
-- `trace_buffer`（tracing 结构版本）
-- `fsverity_info.root_hash`（union 布局）
-- `mt_device`、`wacom_hdev_data`（触摸驱动版本；设备实测触摸正常）
-- missing：`xiaomi_feature_info`、`f2fs_iostat_update` tracepoint（小米私有）、
-  `compat_if_dqblk`
+- `xiaomi_feature_info`（官方为 `{ void *fast_discard_info; }`，已按此包装 fastdiscard 状态）
+- `trace_event_raw_f2fs_iostat_update` / `..._data_offsets_...`（补了对应 TRACE_EVENT）
+- `compat_if_dqblk`（源码已有，补一个 `used` 静态实例使其进入 BTF）
+
+仍存在、且**已确认无法通过改本仓库消除**的残差：
+
+- `pkvm_module_ops.__kabi_reserved1`、`pkvm_hyp_vm.refcount`
+  —— 已用官方 BTF 逐字段比对：两者 sizeof 完全一致（752B / 4912B）。
+  `pkvm_module_ops` 那 8 字节被 `ANDROID_KABI_USE(1, host_stage2_set_owned)` 认领，
+  属 AOSP 正常演进；`pkvm_hyp_vm` 多出 `pvmfw_relinquished`，官方旧版没有。
+  ABI 等价，只是字段名/padding 不同，属比对工具按名比较的误报。
+- `fsverity_info.root_hash`：AOSP 6.18 已重构为 rhash_head + union，官方仍是旧布局。
+- `mt_device`、`wacom_hdev_data`：触摸驱动版本差异，需厂商驱动源码。
 
 ## 安全说明
 

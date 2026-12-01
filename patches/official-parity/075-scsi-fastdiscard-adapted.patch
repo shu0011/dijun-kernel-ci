@@ -35,10 +35,10 @@ index 19d088447..7a4001551 100644
  	depends on SCSI
  
 diff --git a/drivers/scsi/sd.c b/drivers/scsi/sd.c
-index f94ce3813..99a94281c 100644
+index f94ce3813..3fc855305 100644
 --- a/drivers/scsi/sd.c
 +++ b/drivers/scsi/sd.c
-@@ -113,6 +113,35 @@ static void scsi_disk_release(struct device *cdev);
+@@ -113,6 +113,46 @@ static void scsi_disk_release(struct device *cdev);
  
  static DEFINE_IDA(sd_index_ida);
  
@@ -62,8 +62,19 @@ index f94ce3813..99a94281c 100644
 +	unsigned long	multi_unmap_len_max;	/* high-water mark: blocks per UNMAP */
 +};
 +
-+static struct xiaomi_fastdiscard_info *fastdiscard_info;
++/*
++ * ABI parity with the stock kernel: the vendor keeps the fast discard state
++ * behind this one-field container, so the type must exist for BTF/KABI
++ * comparison.  The functional path still dereferences the same pointer.
++ */
++struct xiaomi_feature_info {
++	void *fast_discard_info;
++};
++
++static struct xiaomi_feature_info xiaomi_feature;
 +static DEFINE_MUTEX(fastdiscard_mutex);
++
++#define fastdiscard_info	((struct xiaomi_fastdiscard_info *)xiaomi_feature.fast_discard_info)
 +
 +static bool sd_ufshcd_attached(struct scsi_device *sdev)
 +{
@@ -74,7 +85,7 @@ index f94ce3813..99a94281c 100644
  static mempool_t *sd_page_pool;
  static struct lock_class_key sd_bio_compl_lkclass;
  
-@@ -646,6 +675,85 @@ max_retries_show(struct device *dev, struct device_attribute *attr,
+@@ -646,6 +686,85 @@ max_retries_show(struct device *dev, struct device_attribute *attr,
  
  static DEVICE_ATTR_RW(max_retries);
  
@@ -121,7 +132,7 @@ index f94ce3813..99a94281c 100644
 +			mutex_unlock(&fastdiscard_mutex);
 +			return -ENOMEM;
 +		}
-+		fastdiscard_info = info;
++		xiaomi_feature.fast_discard_info = info;
 +	}
 +	/*
 +	 * Arming the feature and setting the descriptor cap go hand in hand:
@@ -160,7 +171,7 @@ index f94ce3813..99a94281c 100644
  static struct attribute *sd_disk_attrs[] = {
  	&dev_attr_cache_type.attr,
  	&dev_attr_FUA.attr,
-@@ -664,6 +772,10 @@ static struct attribute *sd_disk_attrs[] = {
+@@ -664,6 +783,10 @@ static struct attribute *sd_disk_attrs[] = {
  	&dev_attr_max_medium_access_timeouts.attr,
  	&dev_attr_zoned_cap.attr,
  	&dev_attr_max_retries.attr,
@@ -171,7 +182,7 @@ index f94ce3813..99a94281c 100644
  	NULL,
  };
  ATTRIBUTE_GROUPS(sd_disk);
-@@ -847,6 +959,21 @@ static void sd_config_discard(struct scsi_disk *sdkp, struct queue_limits *lim,
+@@ -847,6 +970,21 @@ static void sd_config_discard(struct scsi_disk *sdkp, struct queue_limits *lim,
  {
  	unsigned int logical_block_size = sdkp->device->sector_size;
  	unsigned int max_blocks = 0;
@@ -193,7 +204,7 @@ index f94ce3813..99a94281c 100644
  
  	lim->discard_alignment = sdkp->unmap_alignment * logical_block_size;
  	lim->discard_granularity = max(sdkp->physical_block_size,
-@@ -862,6 +989,13 @@ static void sd_config_discard(struct scsi_disk *sdkp, struct queue_limits *lim,
+@@ -862,6 +1000,13 @@ static void sd_config_discard(struct scsi_disk *sdkp, struct queue_limits *lim,
  	case SD_LBP_UNMAP:
  		max_blocks = min_not_zero(sdkp->max_unmap_blocks,
  					  (u32)SD_MAX_WS16_BLOCKS);
@@ -207,7 +218,7 @@ index f94ce3813..99a94281c 100644
  		break;
  
  	case SD_LBP_WS16:
-@@ -888,6 +1022,12 @@ static void sd_config_discard(struct scsi_disk *sdkp, struct queue_limits *lim,
+@@ -888,6 +1033,12 @@ static void sd_config_discard(struct scsi_disk *sdkp, struct queue_limits *lim,
  		break;
  	}
  
@@ -220,7 +231,7 @@ index f94ce3813..99a94281c 100644
  	lim->max_hw_discard_sectors = max_blocks *
  		(logical_block_size >> SECTOR_SHIFT);
  }
-@@ -915,18 +1055,57 @@ static blk_status_t sd_setup_unmap_cmnd(struct scsi_cmnd *cmd)
+@@ -915,18 +1066,57 @@ static blk_status_t sd_setup_unmap_cmnd(struct scsi_cmnd *cmd)
  	unsigned int data_len = 24;
  	char *buf;
  

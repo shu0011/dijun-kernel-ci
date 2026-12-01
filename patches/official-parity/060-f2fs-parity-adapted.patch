@@ -3657,10 +3657,10 @@ index 000000000..00cabc99d
 +
 +#endif /* _F2FS_XIAOMI_H */
 diff --git a/include/trace/events/f2fs.h b/include/trace/events/f2fs.h
-index 6da42db60..aa0793826 100644
+index 6da42db60..3953f04a5 100644
 --- a/include/trace/events/f2fs.h
 +++ b/include/trace/events/f2fs.h
-@@ -2623,6 +2623,85 @@ TRACE_EVENT(f2fs_fault_report,
+@@ -2623,6 +2623,119 @@ TRACE_EVENT(f2fs_fault_report,
  		__entry->data)
  );
  
@@ -3741,6 +3741,40 @@ index 6da42db60..aa0793826 100644
 +		show_dev_ino(__entry),
 +		__entry->pgofs,
 +		__entry->blk)
++);
++
++/*
++ * ABI parity with the stock kernel: the vendor kernel carries this trace
++ * event so the generated trace_event_raw_* type exists for BTF/KABI
++ * comparison.  Field set and order match the stock BTF layout.
++ */
++TRACE_EVENT(f2fs_iostat_update,
++
++	TP_PROTO(struct block_device *bdev, enum req_op op, sector_t sector,
++		 unsigned int nr_bytes, unsigned long submit_ts),
++
++	TP_ARGS(bdev, op, sector, nr_bytes, submit_ts),
++
++	TP_STRUCT__entry(
++		__field(dev_t,			dev)
++		__field(enum req_op,		op)
++		__field(sector_t,		sector)
++		__field(unsigned int,		nr_bytes)
++		__field(unsigned long,		submit_ts)
++	),
++
++	TP_fast_assign(
++		__entry->dev = bdev ? bdev->bd_dev : 0;
++		__entry->op = op;
++		__entry->sector = sector;
++		__entry->nr_bytes = nr_bytes;
++		__entry->submit_ts = submit_ts;
++	),
++
++	TP_printk("dev = (%d,%d), op = %d, sector = %llu, nr_bytes = %u, submit_ts = %lu",
++		show_dev(__entry->dev), (int)__entry->op,
++		(unsigned long long)__entry->sector, __entry->nr_bytes,
++		__entry->submit_ts)
 +);
 +
  #endif /* _TRACE_F2FS_H */

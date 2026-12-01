@@ -31,5 +31,6 @@ apply_one() {
 
 apply_one "$PDIR/060-f2fs-parity-adapted.patch" || exit 1
 apply_one "$PDIR/075-scsi-fastdiscard-adapted.patch" || exit 1
+apply_one "$PDIR/076-btf-parity.patch" || exit 1
 
 echo "==> [parity] 官方功能补丁已就绪"
