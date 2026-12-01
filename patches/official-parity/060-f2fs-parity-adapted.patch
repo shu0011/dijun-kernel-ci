@@ -1,0 +1,3754 @@
+diff --git a/block/Kconfig b/block/Kconfig
+index 150279634..3b3525e4a 100644
+--- a/block/Kconfig
++++ b/block/Kconfig
+@@ -26,6 +26,15 @@ menuconfig BLOCK
+ 
+ if BLOCK
+ 
++config BLOCK_HYBRID_UFS
++	bool "Hybrid UFS block layer support"
++	default y
++	help
++	  Provide the block-layer capability hook used by the Xiaomi F2FS
++	  hybrid allocator.  The AOSP implementation has no paired-LUN
++	  device mapping and reports devices as not capable; enabling this
++	  keeps the stock configuration ABI without changing write routing.
++
+ config BLOCK_LEGACY_AUTOLOAD
+ 	bool "Legacy autoloading support"
+ 	default y
+diff --git a/fs/f2fs/Kconfig b/fs/f2fs/Kconfig
+index 5916a02fb..7f8457d9d 100644
+--- a/fs/f2fs/Kconfig
++++ b/fs/f2fs/Kconfig
+@@ -144,9 +144,62 @@ config F2FS_IOSTAT
+ 	  IO statistics tracepoint events. You have to turn on "iostat_enable"
+ 	  sysfs node to enable this feature.
+ 
++config XIAOMI_ENHANCED_IOSTAT
++	bool "Xiaomi enhanced F2FS I/O latency statistics"
++	depends on F2FS_FS && F2FS_IOSTAT
++	default y
++	help
++	  Vendor enhanced IO latency statistics, matching the stock dash sysfs
++	  group (en_iostat_enable / iostat_window_period_s /
++	  iostat_latency_threshold_ms / iostat_window_latency /
++	  iostat_daily_latency).  Latency is sampled per bio through the
++	  android_vh_f2fs_iostat_submit hook and aggregated per backing device
++	  into per-CPU size and latency buckets; the standard iostat accounting
++	  keeps its stock jiffies semantics.
++
++config F2FS_VIP_FILE
++	bool "Xiaomi F2FS VIP inode tracking"
++	depends on F2FS_FS
++	default y
++	help
++	  Track regular files registered through F2FS_IOC_SET_VIP_FILE and
++	  submit their read IO with IOPRIO_CLASS_RT.  The table lives in
++	  struct f2fs_nm_info, is allocated at mount for a data partition over
++	  ~30GiB, and is gated per mount by the vip_file_enable sysfs node
++	  (off by default).
++
++config F2FS_FS_HYBRID_UFS
++	bool "Xiaomi F2FS hybrid UFS allocation"
++	depends on F2FS_FS
++	select BLOCK_HYBRID_UFS
++	default y
++	help
++	  Provide the stock hybrid UFS configuration and sysfs ABI.  The AOSP
++	  block layer has no paired-LUN hybrid allocator, so this implementation
++	  reports the device as not capable and safely falls back to the normal
++	  single-device allocator.
++
+ config F2FS_UNFAIR_RWSEM
+ 	bool "F2FS unfair rw_semaphore"
+ 	depends on F2FS_FS && BLK_CGROUP
+ 	help
+ 	  Use unfair rw_semaphore, if system configured IO priority by block
+ 	  cgroup.
++
++config F2FS_INLINE_EXTENT
++	bool "F2FS inline extent"
++	depends on F2FS_FS
++	default y
++	help
++	  Support the inline extent feature: leverage the inode's data block
++	  address area to store extent-format mapping relationships, replacing
++	  individual block addresses with compact extent entries to optimize
++	  large file random reads.
++
++config F2FS_INLINE_EXTENT_DEBUG
++	bool "F2FS inline extent debug"
++	depends on F2FS_INLINE_EXTENT
++	default n
++	help
++	  Support inline extent debug to stat code coverage and extents
++	  consistency check.
+diff --git a/fs/f2fs/Makefile b/fs/f2fs/Makefile
+index 8a7322d22..9361a0163 100644
+--- a/fs/f2fs/Makefile
++++ b/fs/f2fs/Makefile
+@@ -3,7 +3,8 @@ obj-$(CONFIG_F2FS_FS) += f2fs.o
+ 
+ f2fs-y		:= dir.o file.o inode.o namei.o hash.o super.o inline.o
+ f2fs-y		+= checkpoint.o gc.o data.o node.o segment.o recovery.o
+-f2fs-y		+= shrinker.o extent_cache.o sysfs.o
++f2fs-y		+= shrinker.o extent_cache.o sysfs.o xiaomi.o
++f2fs-$(CONFIG_F2FS_INLINE_EXTENT) += iextent.o
+ f2fs-$(CONFIG_F2FS_STAT_FS) += debug.o
+ f2fs-$(CONFIG_F2FS_FS_XATTR) += xattr.o
+ f2fs-$(CONFIG_F2FS_FS_POSIX_ACL) += acl.o
+diff --git a/fs/f2fs/data.c b/fs/f2fs/data.c
+index cc21a54a5..aece7b9fa 100644
+--- a/fs/f2fs/data.c
++++ b/fs/f2fs/data.c
+@@ -26,6 +26,7 @@
+ #include "node.h"
+ #include "segment.h"
+ #include "iostat.h"
++#include "iextent.h"
+ #include <trace/events/f2fs.h>
+ #undef CREATE_TRACE_POINTS
+ #include <trace/hooks/fs.h>
+@@ -1186,6 +1187,12 @@ static struct bio *f2fs_grab_read_bio(struct inode *inode,
+ 	f2fs_set_bio_crypt_ctx(bio, inode, first_idx, NULL, GFP_NOFS);
+ 	bio->bi_end_io = f2fs_read_end_io;
+ 
++#ifdef CONFIG_F2FS_VIP_FILE
++	/* VIP files read with IOPRIO_CLASS_RT (stock 6.6.118 semantics) */
++	if (NM_I(sbi)->vip.sorted && is_inode_flag_set(inode, FI_VIP_FILE))
++		bio->bi_ioprio = IOPRIO_PRIO_VALUE(IOPRIO_CLASS_RT, 0);
++#endif
++
+ 	if (fscrypt_inode_uses_fs_layer_crypto(inode))
+ 		post_read_steps |= STEP_DECRYPT;
+ 
+@@ -1237,6 +1244,49 @@ static void f2fs_submit_page_read(struct inode *inode, struct fsverity_info *vi,
+ 	f2fs_submit_read_bio(sbi, bio, DATA);
+ }
+ 
++#ifdef CONFIG_F2FS_INLINE_EXTENT
++static bool __set_iext_data_blkaddr(struct dnode_of_data *dn, block_t blkaddr)
++{
++	block_t fofs = f2fs_start_bidx_of_node(ofs_of_node(dn->node_folio),
++						dn->inode) + dn->ofs_in_node;
++	int ret;
++	bool need_update = false;
++
++	/*
++	 * Don't cache extent during recovery, be consistent with largest
++	 * extent.
++	 */
++	if (unlikely(is_sbi_flag_set(F2FS_I_SB(dn->inode), SBI_POR_DOING)) &&
++			fofs >= ADDRS_PER_INODE(dn->inode)) {
++		f2fs_bug_on(F2FS_I_SB(dn->inode),
++			f2fs_iext_last_fofs(dn->inode, dn->inode_folio) >=
++			ADDRS_PER_INODE(dn->inode));
++		return need_update;
++	}
++
++	f2fs_folio_wait_writeback(dn->inode_folio, NODE, true, true);
++	ret = f2fs_iext_update_data_blkaddr(dn->inode, dn->inode_folio, fofs,
++						blkaddr);
++	switch (ret) {
++	case F2FS_IEXT_INSERT_CONVERT:
++		/* caller need to update direct blocks array. */
++		f2fs_iext_convert_to_direct_blocks(dn->inode, dn->inode_folio);
++		need_update = true;
++		fallthrough;
++	case F2FS_IEXT_INSERT_REMOVED:
++	case F2FS_IEXT_INSERT_NORMAL:
++		if (folio_mark_dirty(dn->inode_folio))
++			dn->node_changed = true;
++		break;
++	case F2FS_IEXT_INSERT_DROP:
++		break;
++	default:
++		f2fs_bug_on(F2FS_I_SB(dn->inode), 1);
++	}
++	return need_update;
++}
++#endif
++
+ static void __set_data_blkaddr(struct dnode_of_data *dn, block_t blkaddr)
+ {
+ 	__le32 *addr = get_dnode_addr(dn->inode, dn->node_folio);
+@@ -1244,6 +1294,18 @@ static void __set_data_blkaddr(struct dnode_of_data *dn, block_t blkaddr)
+ 	trace_android_vh_f2fs_dnode_set_blkaddr(dn->inode, blkaddr);
+ 
+ 	dn->data_blkaddr = blkaddr;
++#ifdef CONFIG_F2FS_INLINE_EXTENT
++	if (f2fs_iext_support_inline_extent(dn->inode,
++			dn->inode_folio)) {
++		f2fs_bug_on(F2FS_I_SB(dn->inode),
++				!dn->inode_folio_locked);
++		f2fs_bug_on(F2FS_I_SB(dn->inode),
++				!folio_test_locked(dn->inode_folio));
++		if (!__set_iext_data_blkaddr(dn, blkaddr) &&
++				dn->node_folio == dn->inode_folio)
++			return;
++	}
++#endif
+ 	addr[dn->ofs_in_node] = cpu_to_le32(dn->data_blkaddr);
+ }
+ 
+@@ -1682,6 +1744,61 @@ static bool map_is_mergeable(struct f2fs_sb_info *sbi,
+ 	return false;
+ }
+ 
++#ifdef CONFIG_F2FS_INLINE_EXTENT
++static bool f2fs_iext_map_blocks(struct inode *inode,
++		struct f2fs_map_blocks *map, int flag)
++{
++	struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
++	unsigned int maxblocks = map->m_len;
++	pgoff_t pgoff = (pgoff_t)map->m_lblk;
++	block_t blkaddr;
++	struct folio *ifolio;
++	unsigned int len;
++	int ret;
++
++	if (f2fs_compressed_file(inode))
++		return false;
++
++	ifolio = f2fs_get_inode_folio(sbi, inode->i_ino);
++	if (IS_ERR(ifolio))
++		return false;
++	if (!f2fs_iext_support_inline_extent(inode, ifolio)) {
++		f2fs_folio_put(ifolio, true);
++		return false;
++	}
++	ret = f2fs_iext_lookup_blkaddr(inode, ifolio, pgoff, &blkaddr, &len);
++	f2fs_folio_put(ifolio, true);
++	if (ret)
++		return false;
++
++	if (blkaddr == NULL_ADDR || blkaddr == NEW_ADDR)
++		return false;
++	map->m_pblk = blkaddr;
++	map->m_len = min_t(unsigned int, maxblocks, len);
++	map->m_flags = F2FS_MAP_MAPPED;
++	if (map->m_next_extent)
++		*map->m_next_extent = pgoff + map->m_len;
++
++	/* for hardware encryption, but to avoid potential issue in future */
++	if (flag == F2FS_GET_BLOCK_DIO)
++		f2fs_wait_on_block_writeback_range(inode,
++					map->m_pblk, map->m_len);
++
++	map->m_multidev_dio = f2fs_allow_multi_device_dio(sbi, flag);
++	if (map->m_multidev_dio) {
++		int bidx = f2fs_target_device_index(sbi, map->m_pblk);
++		struct f2fs_dev_info *dev = &sbi->devs[bidx];
++
++		map->m_bdev = dev->bdev;
++		map->m_len = min(map->m_len, dev->end_blk + 1 - map->m_pblk);
++		map->m_pblk -= dev->start_blk;
++	} else {
++		map->m_bdev = inode->i_sb->s_bdev;
++	}
++	return true;
++}
++#endif
++
+ /*
+  * f2fs_map_blocks() tries to find or build mapping relationship which
+  * maps continuous logical blocks to physical blocks, and return such
+@@ -1731,6 +1848,23 @@ int f2fs_map_blocks(struct inode *inode, struct f2fs_map_blocks *map, int flag)
+ 		goto map_more;
+ 	}
+ 
++#ifdef CONFIG_F2FS_INLINE_EXTENT
++	/*
++	 * Precache need to load all mapping to read extent cache, so we need
++	 * to bypass inline extent.
++	 */
++	if (!map->m_may_create && flag != F2FS_GET_BLOCK_PRECACHE &&
++			f2fs_iext_map_blocks(inode, map, flag)) {
++		if (map->m_len == maxblocks ||
++			map->m_multidev_dio ||
++			flag != F2FS_GET_BLOCK_FIEMAP)
++			goto out;
++		pgofs =	(pgoff_t)map->m_lblk + map->m_len;
++		ofs = map->m_len;
++		goto map_more;
++	}
++#endif
++
+ 	map->m_bdev = inode->i_sb->s_bdev;
+ 	map->m_multidev_dio =
+ 		f2fs_allow_multi_device_dio(F2FS_I_SB(inode), flag);
+@@ -3767,6 +3901,31 @@ void f2fs_write_failed(struct inode *inode, loff_t to)
+ 	}
+ }
+ 
++#ifdef CONFIG_F2FS_INLINE_EXTENT
++static bool f2fs_iext_get_data_blkaddr(struct inode *inode,
++			struct folio *ifolio, pgoff_t index, block_t *blkaddr)
++{
++	int ret;
++
++	if (f2fs_compressed_file(inode))
++		return false;
++	if (!f2fs_iext_support_inline_extent(inode, ifolio))
++		return false;
++
++	ret = f2fs_iext_lookup_blkaddr(inode, ifolio, index, blkaddr, NULL);
++	if (ret || *blkaddr == NULL_ADDR || *blkaddr == NEW_ADDR)
++		return false;
++
++	return true;
++}
++#else
++static bool f2fs_iext_get_data_blkaddr(struct inode *inode,
++			struct folio *ifolio, pgoff_t index, block_t *blkaddr)
++{
++	return false;
++}
++#endif
++
+ static int prepare_write_begin(struct f2fs_sb_info *sbi,
+ 			struct folio *folio, loff_t pos, unsigned int len,
+ 			block_t *blk_addr, bool *node_changed)
+@@ -3822,7 +3981,9 @@ static int prepare_write_begin(struct f2fs_sb_info *sbi,
+ 	}
+ 
+ 	if (!f2fs_lookup_read_extent_cache_block(inode, index,
+-						 &dn.data_blkaddr)) {
++				&dn.data_blkaddr) &&
++			!f2fs_iext_get_data_blkaddr(inode, ifolio, index,
++				&dn.data_blkaddr)) {
+ 		if (IS_DEVICE_ALIASING(inode)) {
+ 			err = -ENODATA;
+ 			goto out;
+diff --git a/fs/f2fs/debug.c b/fs/f2fs/debug.c
+index af88db8fd..b77246b6d 100644
+--- a/fs/f2fs/debug.c
++++ b/fs/f2fs/debug.c
+@@ -19,6 +19,7 @@
+ #include "node.h"
+ #include "segment.h"
+ #include "gc.h"
++#include "iextent.h"
+ 
+ static LIST_HEAD(f2fs_stat_list);
+ static DEFINE_SPINLOCK(f2fs_stat_lock);
+@@ -762,6 +763,9 @@ static int stat_show(struct seq_file *s, void *v)
+ 				si->ext_mem[EX_BLOCK_AGE] >> 10);
+ 		seq_printf(s, "  - paged : %llu KB\n",
+ 				si->page_mem >> 10);
++#ifdef CONFIG_F2FS_INLINE_EXTENT_DEBUG
++		f2fs_iext_show_stat(sbi, s);
++#endif
+ 	}
+ 	spin_unlock(&f2fs_stat_lock);
+ 	return 0;
+diff --git a/fs/f2fs/dir.c b/fs/f2fs/dir.c
+index 48f4f98af..5ce365e79 100644
+--- a/fs/f2fs/dir.c
++++ b/fs/f2fs/dir.c
+@@ -14,6 +14,7 @@
+ #include "node.h"
+ #include "acl.h"
+ #include "xattr.h"
++#include "iextent.h"
+ #include <trace/events/f2fs.h>
+ 
+ static inline bool f2fs_should_fallback_to_linear(struct inode *dir)
+@@ -541,6 +542,14 @@ struct folio *f2fs_init_inode_metadata(struct inode *inode, struct inode *dir,
+ 		if (IS_ERR(folio))
+ 			return folio;
+ 
++#ifdef CONFIG_F2FS_INLINE_EXTENT
++		if (S_ISREG(inode->i_mode) &&
++				(F2FS_I(inode)->i_flags & F2FS_EXTENT_FL) &&
++				!is_inode_flag_set(inode, FI_INLINE_DATA)) {
++			f2fs_iext_init_inline_extent(inode, folio);
++			folio_mark_dirty(folio);
++		}
++#endif
+ 		if (S_ISDIR(inode->i_mode)) {
+ 			/* in order to handle error case */
+ 			folio_get(folio);
+diff --git a/fs/f2fs/f2fs.h b/fs/f2fs/f2fs.h
+index 5ee8f0c13..cd847b152 100644
+--- a/fs/f2fs/f2fs.h
++++ b/fs/f2fs/f2fs.h
+@@ -27,6 +27,8 @@
+ #include <linux/rw_hint.h>
+ 
+ #include <linux/fscrypt.h>
++
++#include "xiaomi.h"
+ #include <linux/fsverity.h>
+ 
+ struct pagevec;
+@@ -246,6 +248,7 @@ struct f2fs_mount_info {
+ 	int bggc_mode;			/* bggc mode: off, on or sync */
+ 	int memory_mode;		/* memory mode */
+ 	int errors;			/* errors parameter */
++	int hybrid;			/* hybrid UFS allocation mode */
+ 	int discard_unit;		/*
+ 					 * discard command's offset/size should
+ 					 * be aligned to this unit: block,
+@@ -942,6 +945,7 @@ enum {
+ 	FI_ATOMIC_REPLACE,	/* indicate atomic replace */
+ 	FI_OPENED_FILE,		/* indicate file has been opened */
+ 	FI_DONATE_FINISHED,	/* indicate page donation of file has been finished */
++	FI_VIP_FILE,		/* indicate file is registered as VIP file */
+ 	FI_MAX,			/* max flag, never be used */
+ };
+ 
+@@ -1072,6 +1076,31 @@ enum nat_state {
+ 	MAX_NAT_STATE,
+ };
+ 
++/*
++ * VIP file table (stock dash layout): a sorted array for lookups plus a small
++ * unsorted ring that new registrations land in before being merged.
++ */
++struct vip_inode_sorted {
++	nid_t ino;
++	unsigned int unsorted_idx;
++};
++
++struct vip_inode_unsorted {
++	nid_t ino;
++};
++
++struct f2fs_vip_manager {
++	struct vip_inode_sorted *sorted;
++	struct vip_inode_unsorted *unsorted;
++	unsigned int count;
++	unsigned int capacity;
++	unsigned int unsorted_buf_size;
++	unsigned int unsorted_head;
++	unsigned int unsorted_tail;
++	spinlock_t lock;
++	unsigned int enabled;
++};
++
+ struct f2fs_nm_info {
+ 	block_t nat_blkaddr;		/* base disk address of NAT */
+ 	nid_t max_nid;			/* maximum possible node ids */
+@@ -1112,6 +1141,10 @@ struct f2fs_nm_info {
+ 	char *nat_bitmap_mir;		/* NAT bitmap mirror */
+ #endif
+ 	int bitmap_size;		/* bitmap size */
++
++#ifdef CONFIG_F2FS_VIP_FILE
++	struct f2fs_vip_manager vip;
++#endif
+ };
+ 
+ /*
+@@ -1140,6 +1173,8 @@ static inline void set_new_dnode(struct dnode_of_data *dn, struct inode *inode,
+ 	dn->inode_folio = ifolio;
+ 	dn->node_folio = nfolio;
+ 	dn->nid = nid;
++	if (ifolio != NULL)
++		dn->inode_folio_locked = folio_test_locked(ifolio);
+ }
+ 
+ /*
+@@ -1772,6 +1807,10 @@ struct f2fs_sb_info {
+ 	struct f2fs_nm_info *nm_info;		/* node manager */
+ 	struct inode *node_inode;		/* cache node blocks */
+ 
++#ifdef CONFIG_F2FS_INLINE_EXTENT
++	struct f2fs_iext_info *iext_info;
++#endif
++
+ 	/* for segment-related operations */
+ 	struct f2fs_sm_info *sm_info;		/* segment manager */
+ 
+@@ -2058,6 +2097,9 @@ struct f2fs_sb_info {
+ 	spinlock_t iostat_lat_lock;
+ 	struct iostat_lat_info *iostat_io_lat;
+ #endif
++#ifdef CONFIG_F2FS_FS_HYBRID_UFS
++	struct f2fs_hybrid_info hi;
++#endif
+ #ifdef CONFIG_DEBUG_LOCK_ALLOC
+ 	struct lock_class_key cp_global_sem_key;
+ #endif
+@@ -3117,12 +3159,15 @@ static inline void f2fs_put_page(struct page *page, bool unlock)
+ 	f2fs_folio_put(page_folio(page), unlock);
+ }
+ 
++static inline __le32 *get_dnode_addr(struct inode *inode,
++					struct folio *node_folio);
+ static inline void f2fs_put_dnode(struct dnode_of_data *dn)
+ {
+ 	if (dn->node_folio)
+ 		f2fs_folio_put(dn->node_folio, true);
+ 	if (dn->inode_folio && dn->node_folio != dn->inode_folio)
+-		f2fs_folio_put(dn->inode_folio, false);
++		f2fs_folio_put(dn->inode_folio,
++				dn->inode_folio_locked);
+ 	dn->node_folio = NULL;
+ 	dn->inode_folio = NULL;
+ }
+@@ -3251,9 +3296,20 @@ static inline __le32 *get_dnode_addr(struct inode *inode,
+ 			get_dnode_base(inode, node_folio);
+ }
+ 
++#ifdef CONFIG_F2FS_INLINE_EXTENT
++int f2fs_iext_data_blkaddr(struct inode *inode,
++			struct folio *node_folio, unsigned int offset,
++			block_t *blkaddr);
++#endif
+ static inline block_t data_blkaddr(struct inode *inode,
+ 			struct folio *node_folio, unsigned int offset)
+ {
++#ifdef CONFIG_F2FS_INLINE_EXTENT
++	block_t blkaddr;
++
++	if (!f2fs_iext_data_blkaddr(inode, node_folio, offset, &blkaddr))
++		return blkaddr;
++#endif
+ 	return le32_to_cpu(*(get_dnode_addr(inode, node_folio) + offset));
+ }
+ 
+@@ -3334,6 +3390,7 @@ static inline void f2fs_change_bit(unsigned int nr, char *addr)
+ #define F2FS_NOCOMP_FL			0x00000400 /* Don't compress */
+ #define F2FS_INDEX_FL			0x00001000 /* hash-indexed directory */
+ #define F2FS_DIRSYNC_FL			0x00010000 /* dirsync behaviour (directories only) */
++#define F2FS_EXTENT_FL			0x00080000 /* Extents */
+ #define F2FS_PROJINHERIT_FL		0x20000000 /* Create with parents projid */
+ #define F2FS_CASEFOLD_FL		0x40000000 /* Casefolded file */
+ #define F2FS_DEVICE_ALIAS_FL		0x80000000 /* File for aliasing a device */
+diff --git a/fs/f2fs/file.c b/fs/f2fs/file.c
+index ef221c6d1..5c21cec59 100644
+--- a/fs/f2fs/file.c
++++ b/fs/f2fs/file.c
+@@ -32,6 +32,7 @@
+ #include "acl.h"
+ #include "gc.h"
+ #include "iostat.h"
++#include "iextent.h"
+ #include <trace/events/f2fs.h>
+ #include <uapi/linux/f2fs.h>
+ 
+@@ -663,7 +664,6 @@ void f2fs_truncate_data_blocks_range(struct dnode_of_data *dn, int count)
+ {
+ 	struct f2fs_sb_info *sbi = F2FS_I_SB(dn->inode);
+ 	int nr_free = 0, ofs = dn->ofs_in_node, len = count;
+-	__le32 *addr;
+ 	bool compressed_cluster = false;
+ 	int cluster_index = 0, valid_blocks = 0;
+ 	int cluster_size = F2FS_I(dn->inode)->i_cluster_size;
+@@ -671,12 +671,11 @@ void f2fs_truncate_data_blocks_range(struct dnode_of_data *dn, int count)
+ 	block_t blkstart;
+ 	int blklen = 0;
+ 
+-	addr = get_dnode_addr(dn->inode, dn->node_folio) + ofs;
+-	blkstart = le32_to_cpu(*addr);
++	blkstart = f2fs_data_blkaddr(dn);
+ 
+ 	/* Assumption: truncation starts with cluster */
+-	for (; count > 0; count--, addr++, dn->ofs_in_node++, cluster_index++) {
+-		block_t blkaddr = le32_to_cpu(*addr);
++	for (; count > 0; count--, dn->ofs_in_node++, cluster_index++) {
++		block_t blkaddr = f2fs_data_blkaddr(dn);
+ 
+ 		if (f2fs_compressed_file(dn->inode) &&
+ 					!(cluster_index & (cluster_size - 1))) {
+@@ -719,7 +718,10 @@ void f2fs_truncate_data_blocks_range(struct dnode_of_data *dn, int count)
+ 		if (blklen)
+ 			f2fs_invalidate_blocks(sbi, blkstart, blklen);
+ 
+-		blkstart = le32_to_cpu(*(addr + 1));
++		/* data_blkaddr may exceed the boundary of blocks. */
++		if (count > 1)
++			blkstart = data_blkaddr(dn->inode,
++					dn->node_folio, dn->ofs_in_node + 1);
+ 		blklen = 0;
+ 	}
+ 
+@@ -2122,6 +2124,58 @@ static int f2fs_file_flush(struct file *file, fl_owner_t id)
+ 	return 0;
+ }
+ 
++#ifdef CONFIG_F2FS_INLINE_EXTENT
++static int f2fs_iext_enable_inline_extent(struct inode *inode)
++{
++	int ret = 0;
++	struct folio *ifolio = NULL;
++
++	if (f2fs_has_inline_data(inode))
++		goto out;
++
++	ret = filemap_write_and_wait(inode->i_mapping);
++	if (ret)
++		goto out;
++
++	ifolio = f2fs_get_inode_folio(F2FS_I_SB(inode), inode->i_ino);
++	if (IS_ERR(ifolio))
++		return PTR_ERR(ifolio);
++
++	if (!f2fs_iext_convert_to_inline_extent(inode, ifolio)) {
++		f2fs_folio_put(ifolio, true);
++		f2fs_err(F2FS_I_SB(inode), "convert to inline extent failed!");
++		ret = -EINVAL;
++		goto out;
++	}
++	folio_mark_dirty(ifolio);
++	f2fs_folio_put(ifolio, true);
++
++out:
++	return ret;
++}
++
++static int f2fs_iext_disable_inline_extent(struct inode *inode)
++{
++	struct folio *ifolio;
++	int ret;
++
++	ret = filemap_write_and_wait(inode->i_mapping);
++	if (ret)
++		return ret;
++
++	ifolio = f2fs_get_inode_folio(F2FS_I_SB(inode), inode->i_ino);
++	if (IS_ERR(ifolio))
++		return PTR_ERR(ifolio);
++	if (!f2fs_iext_support_inline_extent(inode, ifolio))
++		goto out;
++	f2fs_iext_convert_to_direct_blocks(inode, ifolio);
++	folio_mark_dirty(ifolio);
++out:
++	f2fs_folio_put(ifolio, true);
++	return 0;
++}
++#endif
++
+ static int f2fs_setflags_common(struct inode *inode, u32 iflags, u32 mask)
+ {
+ 	struct f2fs_inode_info *fi = F2FS_I(inode);
+@@ -2134,6 +2188,30 @@ static int f2fs_setflags_common(struct inode *inode, u32 iflags, u32 mask)
+ 	if (IS_NOQUOTA(inode))
+ 		return -EPERM;
+ 
++#ifdef CONFIG_F2FS_INLINE_EXTENT
++	if (iflags & F2FS_EXTENT_FL) {
++		int ret;
++
++		if (!S_ISREG(inode->i_mode))
++			return -EOPNOTSUPP;
++		if (iflags & F2FS_COMPR_FL)
++			return -EOPNOTSUPP;
++		if (f2fs_compressed_file(inode))
++			return -EOPNOTSUPP;
++		ret = f2fs_iext_enable_inline_extent(inode);
++		if (ret)
++			return ret;
++	}
++	if ((iflags ^ masked_flags) & F2FS_EXTENT_FL) {
++		if (masked_flags & F2FS_EXTENT_FL) {
++			int ret = f2fs_iext_disable_inline_extent(inode);
++
++			if (ret)
++				return ret;
++		}
++	}
++#endif
++
+ 	if ((iflags ^ masked_flags) & F2FS_CASEFOLD_FL) {
+ 		if (!f2fs_sb_has_casefold(F2FS_I_SB(inode)))
+ 			return -EOPNOTSUPP;
+@@ -2221,6 +2299,7 @@ static const struct {
+ 	{ F2FS_NOCOMP_FL,	FS_NOCOMP_FL },
+ 	{ F2FS_INDEX_FL,	FS_INDEX_FL },
+ 	{ F2FS_DIRSYNC_FL,	FS_DIRSYNC_FL },
++	{ F2FS_EXTENT_FL,	FS_EXTENT_FL },
+ 	{ F2FS_PROJINHERIT_FL,	FS_PROJINHERIT_FL },
+ 	{ F2FS_CASEFOLD_FL,	FS_CASEFOLD_FL },
+ };
+@@ -2235,6 +2314,7 @@ static const struct {
+ 		FS_NOCOMP_FL |		\
+ 		FS_INDEX_FL |		\
+ 		FS_DIRSYNC_FL |		\
++		FS_EXTENT_FL |		\
+ 		FS_PROJINHERIT_FL |	\
+ 		FS_ENCRYPT_FL |		\
+ 		FS_INLINE_DATA_FL |	\
+@@ -2251,6 +2331,7 @@ static const struct {
+ 		FS_NOATIME_FL |		\
+ 		FS_NOCOMP_FL |		\
+ 		FS_DIRSYNC_FL |		\
++		FS_EXTENT_FL |		\
+ 		FS_PROJINHERIT_FL |	\
+ 		FS_CASEFOLD_FL)
+ 
+@@ -3644,6 +3725,40 @@ static int f2fs_ioc_io_prio(struct file *filp, unsigned long arg)
+ 	return 0;
+ }
+ 
++#ifdef CONFIG_F2FS_VIP_FILE
++/*
++ * F2FS_IOC_SET_VIP_FILE registers (arg != 0) or unregisters (arg == 0)
++ * the regular file as a VIP file, so that its read IO gets
++ * IOPRIO_CLASS_RT priority until it is unregistered or unlinked.  The
++ * registration is runtime state of the VIP table, no on-disk change.
++ */
++static int f2fs_ioc_set_vip_file(struct file *filp, unsigned long arg)
++{
++	struct inode *inode = file_inode(filp);
++	struct f2fs_vip_manager *vip = &NM_I(F2FS_I_SB(inode))->vip;
++	__u32 flag;
++	int ret;
++
++	if (get_user(flag, (__u32 __user *)arg))
++		return -EFAULT;
++
++	if (!S_ISREG(inode->i_mode))
++		return -EOPNOTSUPP;
++
++	if (!vip->enabled || !vip->sorted || !vip->unsorted)
++		return -EOPNOTSUPP;
++
++	spin_lock(&vip->lock);
++	if (flag)
++		ret = f2fs_vip_insert(F2FS_I_SB(inode), (u32)inode->i_ino);
++	else
++		ret = f2fs_vip_remove(F2FS_I_SB(inode), (u32)inode->i_ino);
++	spin_unlock(&vip->lock);
++
++	return ret;
++}
++#endif /* CONFIG_F2FS_VIP_FILE */
++
+ int f2fs_precache_extents(struct inode *inode)
+ {
+ 	struct f2fs_inode_info *fi = F2FS_I(inode);
+@@ -4753,6 +4868,10 @@ static long __f2fs_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+ 		return f2fs_ioc_get_dev_alias_file(filp, arg);
+ 	case F2FS_IOC_IO_PRIO:
+ 		return f2fs_ioc_io_prio(filp, arg);
++#ifdef CONFIG_F2FS_VIP_FILE
++	case F2FS_IOC_SET_VIP_FILE:
++		return f2fs_ioc_set_vip_file(filp, arg);
++#endif
+ 	default:
+ 		return -ENOTTY;
+ 	}
+@@ -5491,6 +5610,9 @@ long f2fs_compat_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+ 	case F2FS_IOC_COMPRESS_FILE:
+ 	case F2FS_IOC_GET_DEV_ALIAS_FILE:
+ 	case F2FS_IOC_IO_PRIO:
++#ifdef CONFIG_F2FS_VIP_FILE
++	case F2FS_IOC_SET_VIP_FILE:
++#endif
+ 		break;
+ 	default:
+ 		return -ENOIOCTLCMD;
+diff --git a/fs/f2fs/iextent.c b/fs/f2fs/iextent.c
+new file mode 100644
+index 000000000..454f4e113
+--- /dev/null
++++ b/fs/f2fs/iextent.c
+@@ -0,0 +1,873 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * fs/f2fs/iextent.c
++ *
++ * Copyright (c) 2026 Xiaomi Technology Co., Ltd.
++ *             http://www.mi.com/
++ */
++#include <linux/f2fs_fs.h>
++#include <linux/seq_file.h>
++
++#include "f2fs.h"
++#include "iextent.h"
++#include <trace/events/f2fs.h>
++
++/*
++ * ASSERT - debug assertion for inline extent code.
++ * Uses f2fs_bug_on when sbi is available, falls back to WARN_ON_ONCE otherwise.
++ */
++#define ASSERT(sbi, condition) do {			\
++	if (!(sbi))					\
++		WARN_ON_ONCE(!(condition));		\
++	else						\
++		f2fs_bug_on((sbi), !(condition));	\
++} while (0)
++
++bool f2fs_iext_sanity_check(struct folio *ifolio)
++{
++	struct f2fs_iext_header *eh =
++		(struct f2fs_iext_header *)get_dnode_addr(NULL, ifolio);
++	struct f2fs_extent *ix;
++	int inline_extents = EXT_ENTRY_COUNT(eh);
++	int k;
++
++	if (!S_ISREG(le16_to_cpu(F2FS_NODE(ifolio)->i.i_mode)))
++		return false;
++
++	if (inline_extents == 0)
++		return true;
++
++	ix = EXT_FIRST_INDEX(eh);
++	for (k = 0; k < EXT_ENTRY_COUNT(eh); k++, ix++) {
++		if (F2FS_EXT_LEN(ix) == 0)
++			return false;
++		if (F2FS_EXT_LOGICAL_START(ix) > UINT_MAX - F2FS_EXT_LEN(ix))
++			return false;
++		if (F2FS_EXT_PHYSICAL_START(ix) != NEW_ADDR &&
++			F2FS_EXT_PHYSICAL_START(ix) >
++			UINT_MAX - F2FS_EXT_LEN(ix))
++			return false;
++		if (k == 0)
++			continue;
++		if (F2FS_EXT_LOGICAL_START(ix) <=
++				F2FS_EXT_LOGICAL_END(&ix[-1]))
++			return false;
++	}
++	return true;
++}
++
++/*
++ * Borrowed from ext4_ext_binsearch_idx.
++ *
++ * __iext_binsearch_idx:
++ * binary search for the closest index of the given block
++ * the header must be checked before calling this
++ */
++static int __iext_binsearch_idx(struct inode *inode, struct folio *ifolio,
++			block_t block)
++{
++	struct f2fs_iext_header *eh =
++		(struct f2fs_iext_header *)get_dnode_addr(inode, ifolio);
++	struct f2fs_extent *r, *l, *m;
++	int index = 0;
++
++	if (EXT_ENTRY_COUNT(eh) == 0)
++		return -1;
++
++	l = EXT_FIRST_INDEX(eh) + 1;
++	r = EXT_LAST_INDEX(eh);
++	while (l <= r) {
++		m = l + (r - l) / 2;
++		if (block < le32_to_cpu(m->fofs))
++			r = m - 1;
++		else
++			l = m + 1;
++	}
++
++	index = l - EXT_FIRST_INDEX(eh) - 1;
++
++#ifdef CONFIG_F2FS_INLINE_EXTENT_DEBUG
++	{
++		struct f2fs_sb_info *sbi = inode ? F2FS_I_SB(inode) : NULL;
++		struct f2fs_extent *chix, *ix;
++		int k;
++
++		chix = ix = EXT_FIRST_INDEX(eh);
++		for (k = 0; k < EXT_ENTRY_COUNT(eh); k++, ix++) {
++			if (k != 0 && le32_to_cpu(ix->fofs) <=
++			    le32_to_cpu(ix[-1].fofs)) {
++				f2fs_debug(sbi, "k=%d, ix=0x%p, first=0x%p",
++				       k, ix, EXT_FIRST_INDEX(eh));
++				f2fs_debug(sbi, "%u <= %u",
++				       le32_to_cpu(ix->fofs),
++				       le32_to_cpu(ix[-1].fofs));
++			}
++			ASSERT(sbi, !(k && le32_to_cpu(ix->fofs)
++					   <= le32_to_cpu(ix[-1].fofs)));
++			if (block < le32_to_cpu(ix->fofs))
++				break;
++			chix = ix;
++		}
++		ASSERT(sbi, chix == l - 1);
++	}
++#endif
++
++	return index;
++}
++
++static void __ext_add_one_entry(struct f2fs_iext_header *eh, int index,
++			struct f2fs_extent *ext)
++{
++	int inline_extents = EXT_ENTRY_COUNT(eh);
++
++	if (WARN_ON_ONCE(index < 0 || index > inline_extents))
++		return;
++
++	memmove(&eh->exts[index + 1], &eh->exts[index],
++			(inline_extents - index) * sizeof(struct f2fs_extent));
++	memcpy(&eh->exts[index], ext, sizeof(struct f2fs_extent));
++
++	eh->cnt = cpu_to_le32(inline_extents + 1);
++}
++
++static void __ext_del_one_entry(struct f2fs_iext_header *eh, int index)
++{
++	int inline_extents = EXT_ENTRY_COUNT(eh);
++
++	memmove(&eh->exts[index], &eh->exts[index + 1],
++			(inline_extents - index - 1) *
++			sizeof(struct f2fs_extent));
++
++	eh->cnt = cpu_to_le32(inline_extents - 1);
++}
++
++enum {
++	F2FS_EXT_HIT_LEFT = -1,
++	F2FS_EXT_HIT_MID = 0,
++	F2FS_EXT_HIT_RIGHT = 1,
++};
++
++static int __is_iextent_hit(struct f2fs_extent *ext, block_t fofs)
++{
++	block_t start = F2FS_EXT_LOGICAL_START(ext);
++	block_t end = F2FS_EXT_LOGICAL_END(ext);
++
++	if (fofs < start)
++		return F2FS_EXT_HIT_LEFT;
++	if (fofs > end)
++		return F2FS_EXT_HIT_RIGHT;
++	return F2FS_EXT_HIT_MID;
++}
++
++static bool __is_iextent_mergeable(struct f2fs_extent *left,
++			struct f2fs_extent *right)
++{
++	block_t left_blk_start = F2FS_EXT_PHYSICAL_START(left);
++	block_t right_blk_start = F2FS_EXT_PHYSICAL_START(right);
++
++	if (F2FS_EXT_LOGICAL_END(left) + 1 != F2FS_EXT_LOGICAL_START(right))
++		return false;
++
++	/* NEW_ADDR always can merge. */
++	if (left_blk_start == right_blk_start) {
++		/*
++		 * In fallocate context, FALLOC_FL_COLLAPSE_RANGE mode might
++		 * cause `left_blk_start == right_blk_start` and not equal
++		 * NEW_ADDR.
++		 */
++		if (left_blk_start == NEW_ADDR)
++			return true;
++		return false;
++	}
++	if (left_blk_start == NULL_ADDR ||
++			left_blk_start == NEW_ADDR ||
++			right_blk_start == NULL_ADDR ||
++			right_blk_start == NEW_ADDR)
++		return false;
++	if (F2FS_EXT_PHYSICAL_END(left) + 1 != F2FS_EXT_PHYSICAL_START(right))
++		return false;
++
++	return true;
++}
++
++/*
++ * 1. all single extent insert operation must check mergeable at first even for
++ * split case.
++ * 2. all -ENOSPC error will delete the old mapping except for case which will
++ * split extent into 2 separate extent and insert new one.
++ * 3. index point to 0th extent or extent which first fofs is bigger than @fofs.
++ * 4. delete old mapping before insert new one even for extent which len is 1.
++ */
++
++static int __iext_insert_idx(struct inode *inode, struct folio *ifolio,
++				block_t fofs, block_t blkaddr)
++{
++	struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
++	int max_inline_extents = MAX_INLINE_EXTENTS(inode);
++	struct f2fs_iext_header *eh =
++		(struct f2fs_iext_header *)get_dnode_addr(inode, ifolio);
++	int inline_extents = EXT_ENTRY_COUNT(eh);
++	int index = 0, left = -1, right = -1, ret = 0, hit;
++	int merge_bits = 0, max_split_cnt = 0;
++	block_t fofs_start, fofs_end, blk_start;
++	unsigned int len;
++	struct f2fs_extent *last_ext;
++	struct f2fs_extent split;
++	struct f2fs_extent ext = {
++		.fofs = cpu_to_le32(fofs),
++		.blk = cpu_to_le32(blkaddr),
++		.len = cpu_to_le32(1),
++	};
++#ifdef CONFIG_F2FS_INLINE_EXTENT_DEBUG
++	struct f2fs_iext_info *iext_info = sbi->iext_info;
++#endif
++
++	ASSERT(sbi, EXT_ENTRY_COUNT(eh) <= MAX_INLINE_EXTENTS(inode));
++
++	/* 1. insert empty inline extent area. */
++	if (inline_extents == 0) {
++		ASSERT(sbi, max_inline_extents > 0);
++		INLINE_EXT_STAT_INC(iext_info, overwrite_ext_count);
++		goto add_entry;
++	}
++
++	/* 2. try merge with last extent. */
++	last_ext = EXT_LAST_INDEX(eh);
++	if (__is_iextent_mergeable(last_ext, &ext)) {
++		last_ext->len = cpu_to_le32(F2FS_EXT_LEN(last_ext) + 1);
++		INLINE_EXT_STAT_INC(iext_info, fast_right_merge_count);
++		goto out;
++	}
++
++	if (MAX_INLINE_EXTENTS(inode) == inline_extents &&
++			fofs > F2FS_EXT_LOGICAL_END(last_ext)) {
++		INLINE_EXT_STAT_INC(iext_info, drop_insert_new_ext_cnt);
++		ret = -E2BIG;
++		goto out;
++	}
++	/* 3. search extent. */
++	index = __iext_binsearch_idx(inode, ifolio, fofs);
++
++	fofs_start = F2FS_EXT_LOGICAL_START(&eh->exts[index]);
++	fofs_end = F2FS_EXT_LOGICAL_END(&eh->exts[index]);
++	blk_start = F2FS_EXT_PHYSICAL_START(&eh->exts[index]);
++	len = F2FS_EXT_LEN(&eh->exts[index]);
++
++	/* 4. check extent hit. */
++	hit = __is_iextent_hit(&eh->exts[index], fofs);
++	switch (hit) {
++	case F2FS_EXT_HIT_LEFT:
++		/* only if fofs < eh->exts[0].fofs. */
++		ASSERT(sbi, index == 0);
++		right = index;
++		break;
++	case F2FS_EXT_HIT_RIGHT:
++		left = index;
++		if (left + 1 < inline_extents)
++			right = left + 1;
++		break;
++	case F2FS_EXT_HIT_MID:
++		max_split_cnt = 0;
++
++		/* 5. overwrite extent. */
++		if (len == 1) {
++			__ext_del_one_entry(eh, index);
++			inline_extents = EXT_ENTRY_COUNT(eh);
++			/*
++			 * just overwrite for single extent, other cases may
++			 * cause merge.
++			 */
++			if (inline_extents == 0) {
++				/*
++				 * blkaddr can be NULL_ADDR, so need to check
++				 * before update.
++				 */
++				INLINE_EXT_STAT_INC(iext_info,
++						overwrite_ext_count);
++				goto add_entry;
++			}
++			if (index < inline_extents)
++				right = index;
++			if (index - 1 >= 0)
++				index = left = index - 1;
++			/*
++			 * index may not change but extent content has already
++			 * changed.
++			 */
++			fofs_start = F2FS_EXT_LOGICAL_START(&eh->exts[index]);
++			fofs_end = F2FS_EXT_LOGICAL_END(&eh->exts[index]);
++			blk_start = F2FS_EXT_PHYSICAL_START(&eh->exts[index]);
++			len = F2FS_EXT_LEN(&eh->exts[index]);
++			break;
++		}
++		/* 6. split extent. */
++		if (blk_start == NEW_ADDR && blk_start == blkaddr)
++			goto out;
++		if (blk_start != NEW_ADDR &&
++				blk_start + fofs - fofs_start == blkaddr)
++			goto out;
++		if (fofs_start == fofs || fofs_end == fofs)
++			max_split_cnt = 1;
++		else
++			max_split_cnt = 2;
++		switch (max_split_cnt) {
++		case 1:
++			/*
++			 * Corner cases:
++			 * 1. actual split count maybe 0 or 1, because @ext
++			 * might merge with another extent.
++			 * 2. truncate fofs at first even though ext can not
++			 * merge and no space, because ext will add to inline
++			 * extent area or may out of range of inline extent
++			 * area.
++			 */
++			eh->exts[index].len = cpu_to_le32(F2FS_EXT_LEN(
++						&eh->exts[index]) - 1);
++			eh->exts[index].fofs = cpu_to_le32(fofs == fofs_start ?
++						fofs_start + 1 : fofs_start);
++			if (blk_start != NEW_ADDR)
++				eh->exts[index].blk = cpu_to_le32(
++						fofs == fofs_start ?
++						blk_start + 1 : blk_start);
++			/* add ext at index or 'index + 1' */
++			if (fofs == fofs_end) {
++				INLINE_EXT_STAT_INC(iext_info,
++						split_right_count);
++				/* may be can merge with the right of index */
++				if (index + 1 < inline_extents)
++					right = index + 1;
++				else {
++					index++; /* insert to next position. */
++					goto add_entry;
++				}
++			} else {
++				INLINE_EXT_STAT_INC(iext_info,
++						split_left_count);
++				/* may be can merge with the left of index */
++				if (index - 1 >= 0)
++					index = left = index - 1;
++				else
++					goto add_entry;
++			}
++			fofs_start = F2FS_EXT_LOGICAL_START(&eh->exts[index]);
++			fofs_end = F2FS_EXT_LOGICAL_END(&eh->exts[index]);
++			blk_start = F2FS_EXT_PHYSICAL_START(&eh->exts[index]);
++			len = F2FS_EXT_LEN(&eh->exts[index]);
++			break;
++		case 2:
++			if (inline_extents + max_split_cnt >
++					max_inline_extents) {
++				ret = -ENOSPC;
++				goto out;
++			}
++			eh->exts[index].len = cpu_to_le32(fofs - fofs_start);
++
++			split.fofs = cpu_to_le32(fofs + 1);
++			split.len = cpu_to_le32(fofs_end - fofs);
++			if (blk_start != NEW_ADDR)
++				split.blk = cpu_to_le32(blk_start + fofs -
++						fofs_start + 1);
++			else
++				split.blk = cpu_to_le32(blk_start);
++			__ext_add_one_entry(eh, index + 1, &split);
++			inline_extents = EXT_ENTRY_COUNT(eh);
++			/* add ext between index and 'index + 1' */
++			index++;
++			INLINE_EXT_STAT_INC(iext_info, split_mid_count);
++			goto add_entry;
++		default:
++			ASSERT(sbi, 0);
++		}
++		break;
++	default:
++		ASSERT(sbi, 0);
++	}
++	/* 7. try to merge extent. */
++	if (left >= 0 && __is_iextent_mergeable(&eh->exts[left], &ext))
++		merge_bits |= 1;
++	if (right >= 0 && __is_iextent_mergeable(&ext, &eh->exts[right]))
++		merge_bits |= (1 << 1);
++	switch (merge_bits) {
++	case 1:
++		eh->exts[left].len = cpu_to_le32(F2FS_EXT_LEN(
++					&eh->exts[left]) + 1);
++		INLINE_EXT_STAT_INC(iext_info, right_merge_count);
++		goto out;
++	case 2:
++		eh->exts[right].len = cpu_to_le32(F2FS_EXT_LEN(
++					&eh->exts[right]) + 1);
++		eh->exts[right].fofs = cpu_to_le32(fofs);
++		eh->exts[right].blk = cpu_to_le32(blkaddr);
++		INLINE_EXT_STAT_INC(iext_info, left_merge_count);
++		goto out;
++	case 3:
++		eh->exts[left].len = cpu_to_le32(F2FS_EXT_LEN(&eh->exts[left])
++					+ 1 + F2FS_EXT_LEN(&eh->exts[right]));
++		__ext_del_one_entry(eh, right);
++		INLINE_EXT_STAT_INC(iext_info, del_ext_count);
++		INLINE_EXT_STAT_INC(iext_info, lr_merge_count);
++		goto out;
++	default:
++		/* no extent can merge. */
++		ASSERT(sbi, merge_bits == 0);
++	}
++	/* insert ext after found index. always false for split case. */
++	if (fofs > fofs_start)
++		index++;
++	INLINE_EXT_STAT_INC(iext_info, insert_new_ext_count);
++add_entry:
++	/*
++	 * Just bypass insert new NULL_ADDR, because the old blkaddr can not
++	 * be NULL_ADDR, and inserting need to delete it at first.
++	 * This will bypass all newly NULL_ADDR insert operation.
++	 */
++	if (blkaddr == NULL_ADDR) {
++		/* ret = 0; delete succeed. */
++		goto out;
++	}
++	if (inline_extents + 1 > max_inline_extents) {
++		ret = -ENOSPC;
++		goto out;
++	}
++	/* 8. insert as new extent. */
++	INLINE_EXT_STAT_INC(iext_info, add_ext_count);
++	__ext_add_one_entry(eh, index, &ext);
++out:
++	ASSERT(sbi, EXT_ENTRY_COUNT(eh) <= MAX_INLINE_EXTENTS(inode));
++	return ret;
++}
++
++/* Lookup whether fofs is exists in inline extent area. */
++static int __iext_lookup_data_blkaddr(struct inode *inode, struct folio *ifolio,
++				block_t fofs, block_t *blkaddr,
++				unsigned int *len)
++{
++	int index, hit;
++	struct f2fs_iext_header *eh =
++		(struct f2fs_iext_header *)get_dnode_addr(inode, ifolio);
++	int inline_extents = EXT_ENTRY_COUNT(eh);
++	block_t blk_start, fofs_start;
++
++	if (inline_extents == 0)
++		return -ENOENT;
++	index = __iext_binsearch_idx(inode, ifolio, fofs);
++	hit = __is_iextent_hit(&eh->exts[index], fofs);
++	if (hit != F2FS_EXT_HIT_MID)
++		return -ENOENT;
++	blk_start = F2FS_EXT_PHYSICAL_START(&eh->exts[index]);
++	fofs_start = F2FS_EXT_LOGICAL_START(&eh->exts[index]);
++	if (blk_start == NEW_ADDR) {
++		*blkaddr = blk_start;
++		if (len)
++			*len = 1;
++	} else {
++		*blkaddr = blk_start + fofs - fofs_start;
++		if (len)
++			*len = F2FS_EXT_LEN(&eh->exts[index]) -
++					(fofs - fofs_start);
++	}
++	return 0;
++}
++
++int f2fs_iext_lookup_blkaddr(struct inode *inode, struct folio *ifolio,
++					block_t fofs, block_t *blkaddr,
++					unsigned int *len)
++{
++	int error = 0;
++	struct f2fs_iext_header *eh =
++		(struct f2fs_iext_header *)get_dnode_addr(inode, ifolio);
++	struct f2fs_extent *last_ext = EXT_LAST_INDEX(eh);
++
++	if (inode)
++		trace_f2fs_iext_lookup_blkaddr_start(inode, fofs);
++
++	if (EXT_ENTRY_COUNT(eh) == 0 || F2FS_EXT_LOGICAL_END(last_ext) < fofs)
++		error = -ENOENT;
++	else
++		error = __iext_lookup_data_blkaddr(inode, ifolio, fofs,
++						blkaddr, len);
++
++	/* return NULL_ADDR for direct blocks. */
++	if (error && fofs < ADDRS_PER_INODE(inode)) {
++		*blkaddr = NULL_ADDR;
++		error = 0;
++		if (len)
++			*len = 1;
++	}
++
++	if (inode && !error)
++		trace_f2fs_iext_lookup_blkaddr_end(inode, fofs,
++						*blkaddr, len ? *len : 1);
++
++	return error;
++}
++
++/*
++ * Exceptions:
++ * 1. inline extent area is full, blkaddr is overlap with EXT_LAST_INDEX()
++ *    1.1 blkaddr hit the right/left most or middle blk of EXT_LAST_INDEX()
++ *    1.2 the above cases is similar with extent merge
++ * 2. inline extent area is full, blkaddr is less than EXT_LAST_INDEX()
++ *    2.1 remove EXT_LAST_INDEX() and try again.
++ * 3. inline extent area is full, blkaddr is bigger than EXT_LAST_INDEX(), just
++ *    drop it.
++ *
++ * The above exceptions will be handled twice at most, because 1 insert
++ * operation may cause 2 extent insert operations at most.
++ *
++ * This function inform whether need to mark inode folio as dirty through return
++ * value.
++ */
++
++int f2fs_iext_update_data_blkaddr(struct inode *inode, struct folio *ifolio,
++					block_t fofs, block_t blkaddr)
++{
++	struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
++	int error = 0, retry_cnt = 2, hit;
++	int direct_blocks = ADDRS_PER_INODE(inode);
++	unsigned int len;
++	struct f2fs_iext_header *eh =
++		(struct f2fs_iext_header *)get_dnode_addr(inode, ifolio);
++	struct f2fs_extent *last_ext;
++	block_t fofs_start;
++#ifdef CONFIG_F2FS_INLINE_EXTENT_DEBUG
++	struct f2fs_iext_info *iext_info = sbi->iext_info;
++#endif
++
++	trace_f2fs_iext_update_data_blkaddr(inode, fofs, blkaddr);
++
++retry:
++	ASSERT(sbi, retry_cnt >= 0);
++	ASSERT(sbi, EXT_ENTRY_COUNT(eh) <= MAX_INLINE_EXTENTS(inode));
++	error = __iext_insert_idx(inode, ifolio, fofs, blkaddr);
++
++	if (!error)
++		return 0;
++	/*
++	 * fofs doesn't exists in inline extent area and bigger than last
++	 * fofs. Caller only need to give up insert.
++	 */
++	if (error == -E2BIG && fofs >= direct_blocks)
++		return F2FS_IEXT_INSERT_DROP;
++	/* evict the last extent and try to insert again. */
++	/* must be after __iext_insert_idx, which might remove extent. */
++	last_ext = EXT_LAST_INDEX(eh);
++	ASSERT(sbi, last_ext);
++	if (!last_ext)
++		return F2FS_IEXT_INSERT_CONVERT;
++	fofs_start = F2FS_EXT_LOGICAL_START(last_ext);
++	len = F2FS_EXT_LEN(last_ext);
++	hit = __is_iextent_hit(last_ext, fofs);
++	switch (hit) {
++	case F2FS_EXT_HIT_LEFT:
++		/*
++		 * if last extent cover direct blocks, we must interrupt and
++		 * trigger format conversion.
++		 */
++		if (fofs_start < direct_blocks) {
++			error = F2FS_IEXT_INSERT_CONVERT;
++			INLINE_EXT_STAT_INC(iext_info,
++					trigger_ext_format_convert);
++			goto out;
++		}
++		/*
++		 * whether fofs exceed ADDRS_PER_INODE or not, just delete the
++		 * lastest extent and try again.
++		 */
++		INLINE_EXT_STAT_INC(iext_info, evict_last_ext_cnt);
++		__ext_del_one_entry(eh, EXT_ENTRY_COUNT(eh) - 1);
++		break;
++	case F2FS_EXT_HIT_RIGHT:
++		/*
++		 * don't need to cache it in inline extent area and old mapping
++		 * has already removed.
++		 */
++		if (fofs >= direct_blocks) {
++			INLINE_EXT_STAT_INC(iext_info, drop_insert_new_ext_cnt);
++			error = F2FS_IEXT_INSERT_REMOVED;
++			goto out;
++		}
++		INLINE_EXT_STAT_INC(iext_info, trigger_ext_format_convert);
++		error = F2FS_IEXT_INSERT_CONVERT;
++		goto out;
++	case F2FS_EXT_HIT_MID:
++		/*
++		 * if `len == 1` then {fofs, blkaddr, 1} already overwrite old
++		 * extent.
++		 */
++		ASSERT(sbi, len > 1);
++		/*
++		 * truncate [fofs + 1, fofs_start + len - 1] and replace
++		 * last_ext with {fofs, blkaddr, 1}.
++		 * `fofs == fofs_start` will never happen, because
++		 * __iext_insert_idx will truncate fofs.
++		 *
++		 * truncate [fofs, fofs_start + len - 1] when fofs are out of
++		 * range of [0, direct_blocks).
++		 */
++		if (fofs > fofs_start && fofs >= direct_blocks) {
++			last_ext->len = cpu_to_le32(fofs - fofs_start);
++			INLINE_EXT_STAT_INC(iext_info, truncate_last_ext_cnt);
++			if (EXT_ENTRY_COUNT(eh) == MAX_INLINE_EXTENTS(inode)) {
++				error = F2FS_IEXT_INSERT_REMOVED;
++				goto out;
++			}
++		} else {
++			error = F2FS_IEXT_INSERT_CONVERT;
++			goto out;
++		}
++		break;
++	}
++	ASSERT(sbi, EXT_ENTRY_COUNT(eh) <= MAX_INLINE_EXTENTS(inode));
++	retry_cnt--;
++	goto retry;
++out:
++	return error;
++}
++
++static int __iext_convert_to_inline_extent(struct inode *inode,
++				       struct folio *direct_folio,
++				       struct folio *extent_folio)
++{
++	int i = 0, error, direct_blocks = ADDRS_PER_INODE(inode);
++	__le32 *arr = (__le32 *)get_dnode_addr(inode, direct_folio);
++
++	for (; i < direct_blocks; i++) {
++		error = __iext_insert_idx(inode, extent_folio, i,
++					le32_to_cpu(arr[i]));
++		if (error)
++			return error;
++	}
++
++	return 0;
++}
++
++bool f2fs_iext_convert_to_inline_extent(struct inode *inode,
++					struct folio *ifolio)
++{
++	struct f2fs_iext_info *iext_info = F2FS_I_SB(inode)->iext_info;
++	bool updated = false;
++	int ret;
++
++	if (f2fs_iext_support_inline_extent(inode, ifolio))
++		goto out;
++
++	mutex_lock(&iext_info->convert_lock);
++	memcpy(folio_address(iext_info->convert_folio),
++				folio_address(ifolio), PAGE_SIZE);
++	f2fs_iext_init_inline_extent(inode, ifolio);
++	ret = __iext_convert_to_inline_extent(inode, iext_info->convert_folio,
++				ifolio);
++	if (ret)
++		memcpy(folio_address(ifolio),
++				folio_address(iext_info->convert_folio),
++				PAGE_SIZE);
++	else
++		updated = true;
++	mutex_unlock(&iext_info->convert_lock);
++
++out:
++	return updated;
++}
++
++static void __iext_convert_to_direct_blocks(struct inode *inode,
++					struct folio *direct_folio,
++					struct folio *extent_folio)
++{
++	int i = 0, direct_blocks = ADDRS_PER_INODE(inode);
++	struct f2fs_iext_header *eh =
++		(struct f2fs_iext_header *)get_dnode_addr(inode, extent_folio);
++	int inline_extents = EXT_ENTRY_COUNT(eh);
++	int j, len;
++	struct f2fs_extent *ext;
++	block_t fofs_start = 0, blk_start;
++	__le32 *arr = (__le32 *)get_dnode_addr(inode, direct_folio);
++
++	/* set default to NULL_ADDR. */
++	memset(arr, 0, sizeof(__le32) * direct_blocks);
++	for (; fofs_start < direct_blocks && i < inline_extents; i++) {
++		ext = &eh->exts[i];
++		len = F2FS_EXT_LEN(ext);
++		fofs_start = F2FS_EXT_LOGICAL_START(ext);
++		blk_start = F2FS_EXT_PHYSICAL_START(ext);
++		for (j = 0; j < len && fofs_start < direct_blocks; j++) {
++			if (blk_start == NEW_ADDR)
++				arr[fofs_start++] = cpu_to_le32(blk_start);
++			else
++				arr[fofs_start++] = cpu_to_le32(blk_start + j);
++		}
++	}
++}
++
++void f2fs_iext_convert_to_direct_blocks(struct inode *inode,
++					struct folio *ifolio)
++{
++	struct f2fs_iext_info *iext_info = F2FS_I_SB(inode)->iext_info;
++
++	mutex_lock(&iext_info->convert_lock);
++	memcpy_to_folio(iext_info->convert_folio, 0,
++			folio_address(ifolio), PAGE_SIZE);
++	__iext_convert_to_direct_blocks(inode, ifolio,
++			iext_info->convert_folio);
++	mutex_unlock(&iext_info->convert_lock);
++}
++
++/* truncate extent starting from @fofs. */
++void f2fs_iext_truncate_from_blkaddr(struct inode *inode,
++					struct folio *ifolio, block_t fofs)
++{
++	struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
++	int index, hit;
++	unsigned int len;
++	struct f2fs_iext_header *eh =
++		(struct f2fs_iext_header *)get_dnode_addr(inode, ifolio);
++	int inline_extents = EXT_ENTRY_COUNT(eh);
++	struct f2fs_extent *ext;
++	block_t fofs_start;
++
++	if (inline_extents == 0)
++		return;
++	index = __iext_binsearch_idx(inode, ifolio, fofs);
++
++	ext = &eh->exts[index];
++
++	hit = __is_iextent_hit(ext, fofs);
++	switch (hit) {
++	case F2FS_EXT_HIT_LEFT:
++		ASSERT(sbi, index == 0);
++		eh->cnt = cpu_to_le32(0);
++		break;
++	case F2FS_EXT_HIT_RIGHT:
++		eh->cnt = cpu_to_le32(index + 1);
++		break;
++	case F2FS_EXT_HIT_MID:
++		fofs_start = F2FS_EXT_LOGICAL_START(ext);
++		len = F2FS_EXT_LEN(ext);
++
++		if (len == 1 || fofs == fofs_start) {
++			eh->cnt = cpu_to_le32(index);
++			break;
++		}
++		ext->len = cpu_to_le32(fofs - fofs_start);
++		eh->cnt = cpu_to_le32(index + 1);
++		break;
++	default:
++		ASSERT(sbi, 0);
++	}
++}
++
++int f2fs_iext_info_init(struct f2fs_sb_info *sbi)
++{
++	struct f2fs_iext_info *iext_info;
++	struct page *page;
++
++	iext_info = f2fs_kvzalloc(sbi, sizeof(struct f2fs_iext_info),
++				GFP_KERNEL);
++	if (!iext_info)
++		return -ENOMEM;
++
++	page = alloc_pages(GFP_KERNEL, 0);
++	if (!page) {
++		kvfree(iext_info);
++		return -ENOMEM;
++	}
++
++	iext_info->convert_folio = page_folio(page);
++	mutex_init(&iext_info->convert_lock);
++	spin_lock_init(&iext_info->iext_ext_lock);
++	sbi->iext_info = iext_info;
++	return 0;
++}
++
++void f2fs_iext_info_destroy(struct f2fs_sb_info *sbi)
++{
++	if (sbi->iext_info == NULL)
++		return;
++	__free_page(folio_page(sbi->iext_info->convert_folio, 0));
++	kvfree(sbi->iext_info);
++}
++
++int f2fs_iext_update_extension_list(struct f2fs_sb_info *sbi, const char *name,
++					bool set)
++{
++	struct f2fs_iext_info *iext_info = sbi->iext_info;
++	__u8 (*extlist)[F2FS_EXTENSION_LEN] = iext_info->extensions;
++	int count;
++	int i, ret = 0;
++	unsigned long flag;
++
++	if (strlen(name) >= F2FS_EXTENSION_LEN)
++		return -EINVAL;
++
++	spin_lock_irqsave(&iext_info->iext_ext_lock, flag);
++	count = iext_info->iext_ext_cnt;
++	if (set && count == IEXT_EXT_NUM) {
++		ret = -EINVAL;
++		goto out;
++	}
++	for (i = 0; i < count; i++) {
++		if (strcmp(name, extlist[i]))
++			continue;
++
++		if (set) {
++			ret = -EINVAL;
++			goto out;
++		}
++
++		memcpy(extlist[i], extlist[i + 1],
++				F2FS_EXTENSION_LEN * (count - i - 1));
++		memset(extlist[count - 1], 0, F2FS_EXTENSION_LEN);
++		iext_info->iext_ext_cnt--;
++		goto out;
++	}
++
++	if (!set) {
++		ret = -EINVAL;
++		goto out;
++	}
++
++	memcpy(extlist[count], name, strlen(name));
++	iext_info->iext_ext_cnt++;
++out:
++	spin_unlock_irqrestore(&iext_info->iext_ext_lock, flag);
++	return ret;
++}
++
++#ifdef CONFIG_F2FS_INLINE_EXTENT_DEBUG
++void f2fs_iext_show_stat(struct f2fs_sb_info *sbi, struct seq_file *s)
++{
++	struct f2fs_iext_info *iext_info = sbi->iext_info;
++
++	seq_printf(s, "Inline extent code coverage statistics:\n"
++		"  - left_merge_count: %llu\n"
++		"  - right_merge_count: %llu\n"
++		"  - fast_right_merge_count: %llu\n"
++		"  - lr_merge_count: %llu\n"
++		"  - split_left_count: %llu\n"
++		"  - split_right_count: %llu\n"
++		"  - split_mid_count: %llu\n"
++		"  - insert_new_ext_count: %llu\n"
++		"  - overwrite_ext_count: %llu\n"
++		"  - add_ext_count: %llu\n"
++		"  - del_ext_count: %llu\n"
++		"  - evict_last_ext_cnt: %llu\n"
++		"  - truncate_last_ext_cnt: %llu\n"
++		"  - drop_insert_new_ext_cnt: %llu\n"
++		"  - trigger_ext_format_convert: %llu\n",
++		atomic64_read(&iext_info->left_merge_count),
++		atomic64_read(&iext_info->right_merge_count),
++		atomic64_read(&iext_info->fast_right_merge_count),
++		atomic64_read(&iext_info->lr_merge_count),
++		atomic64_read(&iext_info->split_left_count),
++		atomic64_read(&iext_info->split_right_count),
++		atomic64_read(&iext_info->split_mid_count),
++		atomic64_read(&iext_info->insert_new_ext_count),
++		atomic64_read(&iext_info->overwrite_ext_count),
++		atomic64_read(&iext_info->add_ext_count),
++		atomic64_read(&iext_info->del_ext_count),
++		atomic64_read(&iext_info->evict_last_ext_cnt),
++		atomic64_read(&iext_info->truncate_last_ext_cnt),
++		atomic64_read(&iext_info->drop_insert_new_ext_cnt),
++		atomic64_read(&iext_info->trigger_ext_format_convert));
++}
++#endif
+diff --git a/fs/f2fs/iextent.h b/fs/f2fs/iextent.h
+new file mode 100644
+index 000000000..785eed312
+--- /dev/null
++++ b/fs/f2fs/iextent.h
+@@ -0,0 +1,187 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * fs/f2fs/iextent.h
++ *
++ * Copyright (c) 2026 Xiaomi Technology Co., Ltd.
++ *             http://www.mi.com/
++ */
++#ifndef __F2FS_INLINE_EXTENT_H_
++#define __F2FS_INLINE_EXTENT_H_
++
++#include <linux/types.h>
++
++#define F2FS_IEXT_FORMAT_MAGIC1	0xF2F5EF00 /* F2FS Extent Format. */
++/* Use invalid data blkaddr as inline-extent identifier. */
++#define F2FS_IEXT_FORMAT_MAGIC2	(-3U)
++struct f2fs_iext_header {
++	__le32 magic1;		/* magic1 # to identify extent format. */
++	/* magic2 # cannot be a valid blkaddr in non-inline-extent format.*/
++	__le32 magic2;
++	__le32 cnt;		/* total # of extents. */
++	struct f2fs_extent exts[];
++};
++
++#define MAX_INLINE_EXTENTS(inode)	((ADDRS_PER_INODE(inode) * \
++			sizeof(__le32) - sizeof(struct f2fs_iext_header)) / \
++			sizeof(struct f2fs_extent))
++
++#define EXT_FIRST_INDEX(__hdr__) ((__hdr__)->exts)
++#define EXT_ENTRY_COUNT(__hdr__) (le32_to_cpu((__hdr__)->cnt))
++#define EXT_LAST_INDEX(__hdr__) \
++			(EXT_ENTRY_COUNT(__hdr__) ? \
++			&(__hdr__)->exts[EXT_ENTRY_COUNT(__hdr__) - 1] : \
++			NULL)
++
++#define F2FS_EXT_LEN(ext) (le32_to_cpu((ext)->len))
++#define F2FS_EXT_LOGICAL_START(ext) (le32_to_cpu((ext)->fofs))
++#define F2FS_EXT_LOGICAL_END(ext) \
++			((F2FS_EXT_LOGICAL_START(ext) + F2FS_EXT_LEN(ext)) - 1)
++#define F2FS_EXT_PHYSICAL_START(ext) (le32_to_cpu((ext)->blk))
++#define F2FS_EXT_PHYSICAL_END(ext) \
++			((F2FS_EXT_PHYSICAL_START(ext) + F2FS_EXT_LEN(ext)) - 1)
++
++#define IEXT_EXT_NUM 16
++struct f2fs_iext_info {
++	/* preallocated folio used for format conversion. */
++	struct folio *convert_folio;
++	struct mutex convert_lock;	/* protects convert_folio access */
++
++	spinlock_t iext_ext_lock;
++	unsigned char iext_ext_cnt;	/* extension count */
++	unsigned char extensions[IEXT_EXT_NUM][F2FS_EXTENSION_LEN];
++	bool iext_enable;
++#ifdef CONFIG_F2FS_INLINE_EXTENT_DEBUG
++	/* stat for inline extent code coverage. */
++	atomic64_t left_merge_count;
++	atomic64_t right_merge_count;
++	atomic64_t fast_right_merge_count;
++	atomic64_t lr_merge_count;
++	atomic64_t split_left_count;
++	atomic64_t split_right_count;
++	atomic64_t split_mid_count;
++	atomic64_t insert_new_ext_count;
++	atomic64_t overwrite_ext_count;
++	atomic64_t add_ext_count;
++	atomic64_t del_ext_count;
++	atomic64_t evict_last_ext_cnt;
++	atomic64_t truncate_last_ext_cnt;
++	atomic64_t drop_insert_new_ext_cnt;
++	atomic64_t trigger_ext_format_convert;
++#endif
++};
++
++enum {
++	/* insert extent correctly */
++	F2FS_IEXT_INSERT_NORMAL = 0,
++	/* inline area cannot cover all direct blocks */
++	F2FS_IEXT_INSERT_CONVERT,
++	/* didn't modify inode folio, because no space and fofs is too big */
++	F2FS_IEXT_INSERT_DROP,
++	/* modify inode folio, but didn't insert due to no space */
++	F2FS_IEXT_INSERT_REMOVED,
++};
++
++#ifdef CONFIG_F2FS_INLINE_EXTENT_DEBUG
++#define INLINE_EXT_STAT_INC(iext_info, member) \
++			atomic64_inc(&(iext_info)->member)
++#else
++#define INLINE_EXT_STAT_INC(iext_info, member) do { } while (0)
++#endif
++
++#ifdef CONFIG_F2FS_INLINE_EXTENT
++static inline bool f2fs_iext_support_inline_extent(struct inode *inode,
++			struct folio *ifolio)
++{
++	struct f2fs_iext_header *eh =
++		(struct f2fs_iext_header *)get_dnode_addr(inode, ifolio);
++
++	if (__le32_to_cpu(eh->magic1) == F2FS_IEXT_FORMAT_MAGIC1 &&
++			__le32_to_cpu(eh->magic2) == F2FS_IEXT_FORMAT_MAGIC2)
++		return true;
++	return false;
++}
++
++static inline void f2fs_iext_init_inline_extent(struct inode *inode,
++			struct folio *ifolio)
++{
++	struct f2fs_iext_header *eh =
++		(struct f2fs_iext_header *)get_dnode_addr(inode, ifolio);
++
++	eh->magic1 = __cpu_to_le32(F2FS_IEXT_FORMAT_MAGIC1);
++	eh->magic2 = __cpu_to_le32(F2FS_IEXT_FORMAT_MAGIC2);
++	eh->cnt = 0;
++}
++
++static inline bool f2fs_iext_is_enable(struct f2fs_sb_info *sbi)
++{
++	struct f2fs_iext_info *iext_info = sbi->iext_info;
++
++	return READ_ONCE(iext_info->iext_enable);
++}
++
++static inline void f2fs_iext_set_enable(struct f2fs_sb_info *sbi, bool enable)
++{
++	struct f2fs_iext_info *iext_info = sbi->iext_info;
++
++	WRITE_ONCE(iext_info->iext_enable, enable);
++}
++
++static inline block_t f2fs_iext_last_fofs(struct inode *inode,
++			struct folio *ifolio)
++{
++	struct f2fs_iext_header *eh =
++		(struct f2fs_iext_header *)get_dnode_addr(inode, ifolio);
++
++	if (EXT_ENTRY_COUNT(eh) == 0)
++		return 0;
++
++	return F2FS_EXT_LOGICAL_END(EXT_LAST_INDEX(eh));
++}
++#else
++static inline bool f2fs_iext_support_inline_extent(struct inode *inode,
++			struct folio *ifolio)
++{
++	return false;
++}
++
++static inline void f2fs_iext_init_inline_extent(struct inode *inode,
++			struct folio *ifolio)
++{
++}
++
++static inline bool f2fs_iext_is_enable(struct f2fs_sb_info *sbi)
++{
++	return false;
++}
++
++static inline void f2fs_iext_set_enable(struct f2fs_sb_info *sbi, bool enable)
++{
++}
++
++static inline block_t f2fs_iext_last_fofs(struct inode *inode,
++			struct folio *ifolio)
++{
++	return 0;
++}
++#endif
++
++bool f2fs_iext_sanity_check(struct folio *ifolio);
++int f2fs_iext_lookup_blkaddr(struct inode *inode, struct folio *ifolio,
++					block_t fofs, block_t *blkaddr,
++					unsigned int *len);
++int f2fs_iext_update_data_blkaddr(struct inode *inode, struct folio *ifolio,
++					block_t fofs, block_t blkaddr);
++bool f2fs_iext_convert_to_inline_extent(struct inode *inode,
++					struct folio *ifolio);
++void f2fs_iext_convert_to_direct_blocks(struct inode *inode,
++					struct folio *ifolio);
++void f2fs_iext_truncate_from_blkaddr(struct inode *inode,
++					struct folio *ifolio, block_t fofs);
++int f2fs_iext_update_extension_list(struct f2fs_sb_info *sbi, const char *name,
++					bool set);
++int f2fs_iext_info_init(struct f2fs_sb_info *sbi);
++void f2fs_iext_info_destroy(struct f2fs_sb_info *sbi);
++#ifdef CONFIG_F2FS_INLINE_EXTENT_DEBUG
++void f2fs_iext_show_stat(struct f2fs_sb_info *sbi, struct seq_file *s);
++#endif
++#endif
+diff --git a/fs/f2fs/inline.c b/fs/f2fs/inline.c
+index 62a8a1192..e34992175 100644
+--- a/fs/f2fs/inline.c
++++ b/fs/f2fs/inline.c
+@@ -12,6 +12,7 @@
+ 
+ #include "f2fs.h"
+ #include "node.h"
++#include "iextent.h"
+ #include <trace/events/f2fs.h>
+ 
+ static bool support_inline_data(struct inode *inode)
+@@ -210,6 +211,12 @@ int f2fs_convert_inline_folio(struct dnode_of_data *dn, struct folio *folio)
+ clear_out:
+ 	stat_dec_inline_inode(dn->inode);
+ 	clear_inode_flag(dn->inode, FI_INLINE_DATA);
++#ifdef CONFIG_F2FS_INLINE_EXTENT
++	if (F2FS_I(dn->inode)->i_flags & F2FS_EXTENT_FL)
++		if (f2fs_iext_convert_to_inline_extent(
++					dn->inode, dn->inode_folio))
++			folio_mark_dirty(dn->inode_folio);
++#endif
+ 	f2fs_put_dnode(dn);
+ 	return 0;
+ }
+diff --git a/fs/f2fs/inode.c b/fs/f2fs/inode.c
+index cf05c8328..a3ba69c4d 100644
+--- a/fs/f2fs/inode.c
++++ b/fs/f2fs/inode.c
+@@ -619,6 +619,22 @@ struct inode *f2fs_iget(struct super_block *sb, unsigned long ino)
+ make_now:
+ 	f2fs_set_inode_flags(inode);
+ 
++#ifdef CONFIG_F2FS_VIP_FILE
++	/* flag the inode if it is registered in the VIP file table */
++	if (S_ISREG(inode->i_mode)) {
++		struct f2fs_vip_manager *vip = &NM_I(sbi)->vip;
++		bool found = false;
++
++		if (vip->enabled && vip->count) {
++			spin_lock(&vip->lock);
++			f2fs_vip_bsearch(sbi, (u32)ino, &found);
++			if (found)
++				set_inode_flag(inode, FI_VIP_FILE);
++			spin_unlock(&vip->lock);
++		}
++	}
++#endif
++
+ 	if (ino == F2FS_NODE_INO(sbi)) {
+ 		inode->i_mapping->a_ops = &f2fs_node_aops;
+ 		mapping_set_gfp_mask(inode->i_mapping, GFP_NOFS);
+@@ -873,6 +889,11 @@ void f2fs_evict_inode(struct inode *inode)
+ 	int err = 0;
+ 	bool freeze_protected = false;
+ 
++#ifdef CONFIG_F2FS_VIP_FILE
++	if (!inode->i_nlink)
++		f2fs_vip_remove(sbi, inode->i_ino);
++#endif
++
+ 	f2fs_abort_atomic_write(inode, true);
+ 
+ 	if (fi->cow_inode && f2fs_is_cow_file(fi->cow_inode)) {
+diff --git a/fs/f2fs/iostat.c b/fs/f2fs/iostat.c
+index 96a928183..7a49b3a51 100644
+--- a/fs/f2fs/iostat.c
++++ b/fs/f2fs/iostat.c
+@@ -14,10 +14,546 @@
+ #include "iostat.h"
+ #include <trace/events/f2fs.h>
+ #include <trace/hooks/fs.h>
++#ifdef CONFIG_XIAOMI_ENHANCED_IOSTAT
++#include <linux/sysfs.h>
++#include <linux/ktime.h>
++#include <linux/percpu.h>
++#include <linux/cpumask.h>
++#include <linux/smp.h>
++#include <linux/jiffies.h>
++#include <linux/string.h>
++#include <linux/bits.h>
++#endif
+ 
+ static struct kmem_cache *bio_iostat_ctx_cache;
+ static mempool_t *bio_iostat_ctx_pool;
+ 
++#ifdef CONFIG_XIAOMI_ENHANCED_IOSTAT
++/*
++ * Xiaomi enhanced IO latency statistics (CONFIG_XIAOMI_ENHANCED_IOSTAT).
++ *
++ * Layout and semantics follow the stock dash kernel exactly (verified against
++ * the BTF of the factory boot image): one struct enhanced_iostat per backing
++ * device, held in a small global table, with per-CPU struct iostat_stats.
++ *
++ *  window_stats[20]   = [2 dir][5 size][2 slot]  double-buffered window
++ *  window_ab_stats[20]= same shape, over-threshold subset
++ *  daily_stats[10]    = [2 dir][5 size]          cumulative
++ *  daily_ab_stats[10] = same shape, over-threshold subset
++ *  delay_stats[10]    = [2 dir][5 latency band]  histogram
++ *
++ * Size bands are 16K/128K/256K/512K/512K+; latency bands 1/5/10/50ms+.
++ * The standard iostat accounting keeps its own jiffies semantics: the
++ * submit hook only stamps a ktime anchor for mounts that have the enhanced
++ * statistics enabled, and the completion path restores the equivalent
++ * jiffies value before the stock code looks at it.
++ */
++#define MI_IOSTAT_NR_SIZE	5
++#define MI_IOSTAT_NR_LAT	5
++#define MI_IOSTAT_NR_DIR	2
++#define MI_IOSTAT_NR_SLOT	2
++#define MI_IOSTAT_NR_OBJ	5
++
++#define MI_IOSTAT_WIN_CELLS	(MI_IOSTAT_NR_DIR * MI_IOSTAT_NR_SIZE)
++#define MI_IOSTAT_DAILY_CELLS	(MI_IOSTAT_NR_DIR * MI_IOSTAT_NR_SIZE)
++#define MI_IOSTAT_DELAY_CELLS	(MI_IOSTAT_NR_DIR * MI_IOSTAT_NR_LAT)
++
++#define MI_IOSTAT_SIZE_KB_SMALL		16
++#define MI_IOSTAT_SIZE_KB_MID		128
++#define MI_IOSTAT_SIZE_BYTES_256K	0x403FF
++#define MI_IOSTAT_SIZE_BYTES_512K	0x803FF
++
++#define MI_IOSTAT_LAT_1MS	1000000ULL
++#define MI_IOSTAT_LAT_5MS	5000000ULL
++#define MI_IOSTAT_LAT_10MS	10000000ULL
++#define MI_IOSTAT_LAT_50MS	50000000ULL
++
++#define MI_IOSTAT_PERIOD_DEFAULT_NS	60000000000ULL	/* 60s */
++#define MI_IOSTAT_THRESHOLD_DEFAULT_NS	100000000ULL	/* 100ms */
++
++#define MI_IOSTAT_TS_FLAG	BIT_ULL(63)
++
++/* One {sum, peak, count} cell, matching struct latency_stats in the BTF. */
++struct latency_stats {
++	unsigned long sum_lat;
++	unsigned long peak_lat;
++	unsigned int bio_cnt;
++};
++
++struct iostat_stats {
++	unsigned int current_window_idx;
++	unsigned long current_window_start;
++	struct latency_stats window_stats[MI_IOSTAT_WIN_CELLS * MI_IOSTAT_NR_SLOT];
++	struct latency_stats window_ab_stats[MI_IOSTAT_WIN_CELLS * MI_IOSTAT_NR_SLOT];
++	struct latency_stats daily_stats[MI_IOSTAT_DAILY_CELLS];
++	struct latency_stats daily_ab_stats[MI_IOSTAT_DAILY_CELLS];
++	struct latency_stats delay_stats[MI_IOSTAT_DELAY_CELLS];
++};
++
++struct enhanced_iostat {
++	dev_t dev_id;
++	bool en_iostat_enable;
++	unsigned long window_period_ns;
++	unsigned long latency_threshold_ns[MI_IOSTAT_NR_SIZE];
++	struct iostat_stats __percpu *stats;
++};
++
++/*
++ * Not static: the stock dash kernel exposes both iostat_array and
++ * iostat_array_size.  The element type is file-local, so the header only
++ * forwards the accessor.
++ */
++static struct enhanced_iostat *iostat_array[MI_IOSTAT_NR_OBJ];
++static DEFINE_SPINLOCK(iostat_array_lock);
++
++size_t iostat_array_size(void)
++{
++	return ARRAY_SIZE(iostat_array);
++}
++
++static const char *const mi_size_str[MI_IOSTAT_NR_SIZE] = {
++	"16", "128", "256", "512", "512+"
++};
++static const char *const mi_dir_str[MI_IOSTAT_NR_DIR] = {
++	"READ", "WRITE"
++};
++static const char *const mi_lat_str[MI_IOSTAT_NR_LAT] = {
++	"1", "5", "10", "50", "50+"
++};
++
++static struct enhanced_iostat *mi_iostat_lookup(dev_t dev_id)
++{
++	int i;
++
++	for (i = 0; i < MI_IOSTAT_NR_OBJ; i++) {
++		struct enhanced_iostat *obj = iostat_array[i];
++
++		if (obj && obj->dev_id == dev_id)
++			return obj;
++	}
++	return NULL;
++}
++
++void *f2fs_get_iostat(struct f2fs_sb_info *sbi)
++{
++	if (!sbi || !sbi->sb || !sbi->sb->s_bdev)
++		return NULL;
++	return mi_iostat_lookup(sbi->sb->s_bdev->bd_dev);
++}
++
++bool mi_iostat_get_enable(void *iostat)
++{
++	return ((struct enhanced_iostat *)iostat)->en_iostat_enable;
++}
++
++void mi_iostat_set_enable(void *iostat, bool on)
++{
++	((struct enhanced_iostat *)iostat)->en_iostat_enable = on;
++}
++
++u64 mi_iostat_get_period_ns(void *iostat)
++{
++	return ((struct enhanced_iostat *)iostat)->window_period_ns;
++}
++
++void mi_iostat_set_period_ns(void *iostat, u64 ns)
++{
++	((struct enhanced_iostat *)iostat)->window_period_ns = ns;
++}
++
++void mi_iostat_get_thresholds_ns(void *iostat, u64 ns[MI_IOSTAT_NR_SIZE])
++{
++	struct enhanced_iostat *obj = iostat;
++	int i;
++
++	for (i = 0; i < MI_IOSTAT_NR_SIZE; i++)
++		ns[i] = obj->latency_threshold_ns[i];
++}
++
++void mi_iostat_set_thresholds_ns(void *iostat,
++		const u64 ns[MI_IOSTAT_NR_SIZE])
++{
++	struct enhanced_iostat *obj = iostat;
++	int i;
++
++	for (i = 0; i < MI_IOSTAT_NR_SIZE; i++)
++		obj->latency_threshold_ns[i] = ns[i];
++}
++
++static unsigned int mi_size_bucket(struct bio *bio)
++{
++	unsigned int kb = bio->bi_iter.bi_size >> 10;
++	unsigned int bucket = 0;
++
++	if (kb > MI_IOSTAT_SIZE_KB_SMALL)
++		bucket++;
++	if (kb > MI_IOSTAT_SIZE_KB_MID)
++		bucket++;
++	if (bio->bi_iter.bi_size > MI_IOSTAT_SIZE_BYTES_256K)
++		bucket++;
++	if (bio->bi_iter.bi_size > MI_IOSTAT_SIZE_BYTES_512K)
++		bucket++;
++	return bucket;
++}
++
++static unsigned int mi_lat_bucket(u64 lat_ns)
++{
++	unsigned int bucket = 0;
++
++	if (lat_ns >= MI_IOSTAT_LAT_1MS)
++		bucket++;
++	if (lat_ns >= MI_IOSTAT_LAT_5MS)
++		bucket++;
++	if (lat_ns >= MI_IOSTAT_LAT_10MS)
++		bucket++;
++	if (lat_ns >= MI_IOSTAT_LAT_50MS)
++		bucket++;
++	return bucket;
++}
++
++static void mi_cell_update(struct latency_stats *e, u64 lat_ns)
++{
++	e->sum_lat += lat_ns;
++	if (e->peak_lat < lat_ns)
++		e->peak_lat = lat_ns;
++	e->bio_cnt++;
++}
++
++static void mi_iostat_account(struct enhanced_iostat *obj, struct bio *bio,
++		u64 now, u64 lat_ns)
++{
++	struct iostat_stats *st;
++	unsigned int dir = op_is_write(bio_op(bio));
++	unsigned int size = mi_size_bucket(bio);
++	unsigned int latb = mi_lat_bucket(lat_ns);
++	unsigned int cell = dir * MI_IOSTAT_NR_SIZE + size;
++	unsigned int idx;
++
++	preempt_disable();
++	st = this_cpu_ptr(obj->stats);
++	idx = st->current_window_idx & 1;
++
++	if (now - st->current_window_start > obj->window_period_ns) {
++		unsigned int new_idx = (~idx) & 1;
++
++		st->current_window_idx = new_idx;
++		st->current_window_start = now;
++		memset(&st->window_stats[new_idx * MI_IOSTAT_WIN_CELLS], 0,
++		       sizeof(st->window_stats[0]) * MI_IOSTAT_WIN_CELLS);
++		memset(&st->window_ab_stats[new_idx * MI_IOSTAT_WIN_CELLS], 0,
++		       sizeof(st->window_ab_stats[0]) * MI_IOSTAT_WIN_CELLS);
++		idx = new_idx;
++	}
++
++	mi_cell_update(&st->window_stats[idx * MI_IOSTAT_WIN_CELLS + cell],
++		       lat_ns);
++	mi_cell_update(&st->daily_stats[cell], lat_ns);
++
++	if (lat_ns > obj->latency_threshold_ns[size]) {
++		mi_cell_update(&st->window_ab_stats[idx * MI_IOSTAT_WIN_CELLS +
++						   cell], lat_ns);
++		mi_cell_update(&st->daily_ab_stats[cell], lat_ns);
++	}
++
++	mi_cell_update(&st->delay_stats[dir * MI_IOSTAT_NR_LAT + latb], lat_ns);
++	preempt_enable();
++}
++
++static void mi_iostat_update(struct bio_iostat_ctx *iostat_ctx,
++		struct bio *bio)
++{
++	u64 anchored = iostat_ctx->submit_ts;
++	struct enhanced_iostat *obj;
++	u64 now, lat_ns;
++
++	if (!(anchored & MI_IOSTAT_TS_FLAG))
++		return;
++	anchored &= ~MI_IOSTAT_TS_FLAG;
++
++	now = ktime_get();
++	lat_ns = now - anchored;
++	iostat_ctx->submit_ts = jiffies - nsecs_to_jiffies64(lat_ns);
++
++	obj = mi_iostat_lookup(iostat_ctx->sbi->sb->s_bdev->bd_dev);
++	if (!obj || !obj->en_iostat_enable)
++		return;
++
++	mi_iostat_account(obj, bio, now, lat_ns);
++}
++
++static void mi_iostat_submit_anchor(void *unused, struct super_block *sb,
++		int type, struct bio *bio)
++{
++	struct bio_iostat_ctx *iostat_ctx = bio->bi_private;
++	struct enhanced_iostat *obj;
++
++	if (!iostat_ctx || !sb || !sb->s_bdev)
++		return;
++
++	obj = mi_iostat_lookup(sb->s_bdev->bd_dev);
++	if (!obj || !obj->en_iostat_enable)
++		return;
++
++	iostat_ctx->submit_ts = ktime_get() | MI_IOSTAT_TS_FLAG;
++}
++
++/*
++ * Print one section (Normal or Abnormal) of a size-bucket table.  windowed
++ * selects the double-buffered shape (slot * cells + dir * cells + i); plain
++ * mode addresses the cumulative arrays by dir * cells + i.  A CPU whose
++ * window already rotated past bound is skipped so a stale half-filled buffer
++ * is not reported as the live window.
++ */
++static void mi_dump_section(struct enhanced_iostat *obj, char **pbuf,
++		ssize_t *plen, const char *title, const char *tab,
++		struct latency_stats *(*pick)(struct iostat_stats *, unsigned int),
++		unsigned int cells, bool windowed, bool prev, bool with_threshold)
++{
++	u64 now = windowed ? ktime_get() : 0;
++	u64 bound = windowed ? obj->window_period_ns * (prev ? 3 : 2) : 0;
++	int cpu, i, dir;
++	ssize_t len = *plen;
++	char *buf = *pbuf;
++
++	len += sysfs_emit_at(buf, len, "\n%s\n%-10s %-16s %-11s %-16s%s\n",
++			title, tab, "Sum(ms)", "Count", "Peak(ms)",
++			with_threshold ? " Threshold(ms)" : "");
++	for (dir = 0; dir < MI_IOSTAT_NR_DIR; dir++) {
++		len += sysfs_emit_at(buf, len, "[%s]\n", mi_dir_str[dir]);
++		for (i = 0; i < cells; i++) {
++			unsigned long sum = 0, peak = 0;
++			unsigned int cnt = 0;
++			struct latency_stats *e;
++
++			for_each_possible_cpu(cpu) {
++				struct iostat_stats *st =
++						per_cpu_ptr(obj->stats, cpu);
++				unsigned int cell;
++
++				if (windowed &&
++				    now - st->current_window_start > bound)
++					continue;
++				if (windowed) {
++					unsigned int slot =
++						prev ? (~st->current_window_idx) & 1
++						     : st->current_window_idx & 1;
++
++					cell = slot * MI_IOSTAT_WIN_CELLS +
++					       dir * cells + i;
++				} else {
++					cell = dir * cells + i;
++				}
++				e = pick(st, cell);
++				sum += e->sum_lat;
++				if (peak < e->peak_lat)
++					peak = e->peak_lat;
++				cnt += e->bio_cnt;
++			}
++			if (with_threshold)
++				len += sysfs_emit_at(buf, len,
++					"%-10s %-16lu %-11u %-16lu %lu\n",
++					mi_size_str[i], sum / NSEC_PER_MSEC, cnt,
++					peak / NSEC_PER_MSEC,
++					obj->latency_threshold_ns[i] /
++					NSEC_PER_MSEC);
++			else
++				len += sysfs_emit_at(buf, len,
++					"%-10s %-16lu %-11u %-16lu\n",
++					mi_size_str[i], sum / NSEC_PER_MSEC, cnt,
++					peak / NSEC_PER_MSEC);
++		}
++	}
++	*plen = len;
++}
++
++static struct latency_stats *mi_pick_daily(struct iostat_stats *st,
++		unsigned int cell)
++{
++	return &st->daily_stats[cell];
++}
++
++static struct latency_stats *mi_pick_daily_ab(struct iostat_stats *st,
++		unsigned int cell)
++{
++	return &st->daily_ab_stats[cell];
++}
++
++ssize_t iostat_daily_latency_show(struct f2fs_sb_info *sbi, char *buf)
++{
++	struct enhanced_iostat *obj = f2fs_get_iostat(sbi);
++	ssize_t len = 0;
++
++	if (!obj || !obj->en_iostat_enable)
++		return sysfs_emit(buf, "I/O stats not available\n");
++
++	mi_dump_section(obj, &buf, &len, "Normal:", "Size(k)",
++			mi_pick_daily, MI_IOSTAT_NR_SIZE, false, false, false);
++	mi_dump_section(obj, &buf, &len, "Abnormal:", "Size(k)",
++			mi_pick_daily_ab, MI_IOSTAT_NR_SIZE, false, false, true);
++	return len;
++}
++
++static struct latency_stats *mi_pick_win(struct iostat_stats *st,
++		unsigned int cell)
++{
++	return &st->window_stats[cell];
++}
++
++static struct latency_stats *mi_pick_win_ab(struct iostat_stats *st,
++		unsigned int cell)
++{
++	return &st->window_ab_stats[cell];
++}
++
++ssize_t iostat_window_latency_show(struct f2fs_sb_info *sbi, char *buf)
++{
++	struct enhanced_iostat *obj = f2fs_get_iostat(sbi);
++	ssize_t len = 0;
++
++	if (!obj || !obj->en_iostat_enable)
++		return sysfs_emit(buf, "I/O stats not available\n");
++
++	/*
++	 * Report the window being filled and the last completed one, matching
++	 * the stock dash output (two table runs per section).
++	 */
++	mi_dump_section(obj, &buf, &len, "Normal (current window):",
++			"Size(k)", mi_pick_win, MI_IOSTAT_NR_SIZE, true, false,
++			false);
++	mi_dump_section(obj, &buf, &len, "Normal (previous window):",
++			"Size(k)", mi_pick_win, MI_IOSTAT_NR_SIZE, true, true,
++			false);
++	mi_dump_section(obj, &buf, &len, "Abnormal (current window):",
++			"Size(k)", mi_pick_win_ab, MI_IOSTAT_NR_SIZE, true, false,
++			true);
++	mi_dump_section(obj, &buf, &len, "Abnormal (previous window):",
++			"Size(k)", mi_pick_win_ab, MI_IOSTAT_NR_SIZE, true, true,
++			true);
++	return len;
++}
++
++ssize_t iostat_daily_stats_reset(struct f2fs_sb_info *sbi, const char *buf,
++		size_t len)
++{
++	struct enhanced_iostat *obj = f2fs_get_iostat(sbi);
++	char *p;
++	int cpu;
++
++	if (!obj || !obj->en_iostat_enable)
++		return -ENODATA;
++
++	p = strim((char *)buf);
++	if (strncmp(p, "reset", 5))
++		return -EINVAL;
++
++	for_each_possible_cpu(cpu) {
++		struct iostat_stats *st = per_cpu_ptr(obj->stats, cpu);
++
++		memset(st->daily_stats, 0, sizeof(st->daily_stats));
++		memset(st->daily_ab_stats, 0, sizeof(st->daily_ab_stats));
++		memset(st->delay_stats, 0, sizeof(st->delay_stats));
++	}
++	return len;
++}
++
++void iostat_latency_stats_reset(struct f2fs_sb_info *sbi)
++{
++	struct enhanced_iostat *obj = f2fs_get_iostat(sbi);
++	int cpu;
++
++	if (!obj)
++		return;
++
++	for_each_possible_cpu(cpu) {
++		struct iostat_stats *st = per_cpu_ptr(obj->stats, cpu);
++
++		memset(st->window_stats, 0, sizeof(st->window_stats));
++		memset(st->window_ab_stats, 0, sizeof(st->window_ab_stats));
++		memset(st->daily_stats, 0, sizeof(st->daily_stats));
++		memset(st->daily_ab_stats, 0, sizeof(st->daily_ab_stats));
++		memset(st->delay_stats, 0, sizeof(st->delay_stats));
++	}
++}
++
++static int mi_iostat_obj_create(struct f2fs_sb_info *sbi)
++{
++	struct enhanced_iostat *obj;
++	dev_t dev_id = sbi->sb->s_bdev->bd_dev;
++	int i, cpu;
++
++	spin_lock(&iostat_array_lock);
++	obj = mi_iostat_lookup(dev_id);
++	spin_unlock(&iostat_array_lock);
++	if (obj)
++		return 0;
++
++	obj = kzalloc(sizeof(*obj), GFP_KERNEL);
++	if (!obj)
++		return -ENOMEM;
++
++	obj->dev_id = dev_id;
++	obj->en_iostat_enable = false;
++	obj->window_period_ns = MI_IOSTAT_PERIOD_DEFAULT_NS;
++	for (i = 0; i < MI_IOSTAT_NR_SIZE; i++)
++		obj->latency_threshold_ns[i] = MI_IOSTAT_THRESHOLD_DEFAULT_NS;
++
++	obj->stats = alloc_percpu(struct iostat_stats);
++	if (!obj->stats) {
++		kfree(obj);
++		return -ENOMEM;
++	}
++
++	for_each_possible_cpu(cpu) {
++		struct iostat_stats *st = per_cpu_ptr(obj->stats, cpu);
++
++		memset(st, 0, sizeof(*st));
++		st->current_window_start = ktime_get();
++	}
++
++	spin_lock(&iostat_array_lock);
++	if (mi_iostat_lookup(dev_id)) {
++		spin_unlock(&iostat_array_lock);
++		free_percpu(obj->stats);
++		kfree(obj);
++		return 0;
++	}
++	for (i = 0; i < MI_IOSTAT_NR_OBJ; i++) {
++		if (!iostat_array[i]) {
++			iostat_array[i] = obj;
++			break;
++		}
++	}
++	spin_unlock(&iostat_array_lock);
++
++	if (i == MI_IOSTAT_NR_OBJ) {
++		free_percpu(obj->stats);
++		kfree(obj);
++	}
++	return 0;
++}
++
++static void mi_iostat_obj_destroy(struct f2fs_sb_info *sbi)
++{
++	dev_t dev_id = sbi->sb->s_bdev->bd_dev;
++	int i;
++
++	spin_lock(&iostat_array_lock);
++	for (i = 0; i < MI_IOSTAT_NR_OBJ; i++) {
++		struct enhanced_iostat *obj = iostat_array[i];
++
++		if (obj && obj->dev_id == dev_id) {
++			iostat_array[i] = NULL;
++			spin_unlock(&iostat_array_lock);
++			free_percpu(obj->stats);
++			kfree(obj);
++			return;
++		}
++	}
++	spin_unlock(&iostat_array_lock);
++}
++
++#endif /* CONFIG_XIAOMI_ENHANCED_IOSTAT */
++
+ static inline unsigned long long iostat_get_avg_bytes(struct f2fs_sb_info *sbi,
+ 	enum iostat_type type)
+ {
+@@ -280,6 +816,10 @@ void iostat_update_and_unbind_ctx(struct bio *bio)
+ 	enum iostat_lat_type lat_type;
+ 	bool skip = false;
+ 
++#ifdef CONFIG_XIAOMI_ENHANCED_IOSTAT
++	mi_iostat_update(iostat_ctx, bio);
++#endif
++
+ 	trace_android_vh_f2fs_iostat_update(iostat_ctx->sbi->sb, bio, &skip);
+ 	if (op_is_write(bio_op(bio))) {
+ 		lat_type = bio->bi_opf & REQ_SYNC ?
+@@ -320,6 +860,10 @@ int __init f2fs_init_iostat_processing(void)
+ 					 bio_iostat_ctx_cache);
+ 	if (!bio_iostat_ctx_pool)
+ 		goto fail_free_cache;
++#ifdef CONFIG_XIAOMI_ENHANCED_IOSTAT
++	register_trace_android_vh_f2fs_iostat_submit(mi_iostat_submit_anchor,
++			NULL);
++#endif
+ 	return 0;
+ 
+ fail_free_cache:
+@@ -330,6 +874,11 @@ int __init f2fs_init_iostat_processing(void)
+ 
+ void f2fs_destroy_iostat_processing(void)
+ {
++#ifdef CONFIG_XIAOMI_ENHANCED_IOSTAT
++	unregister_trace_android_vh_f2fs_iostat_submit(mi_iostat_submit_anchor,
++			NULL);
++	tracepoint_synchronize_unregister();
++#endif
+ 	mempool_destroy(bio_iostat_ctx_pool);
+ 	kmem_cache_destroy(bio_iostat_ctx_cache);
+ }
+@@ -346,10 +895,17 @@ int f2fs_init_iostat(struct f2fs_sb_info *sbi)
+ 	if (!sbi->iostat_io_lat)
+ 		return -ENOMEM;
+ 
++#ifdef CONFIG_XIAOMI_ENHANCED_IOSTAT
++	return mi_iostat_obj_create(sbi);
++#else
+ 	return 0;
++#endif
+ }
+ 
+ void f2fs_destroy_iostat(struct f2fs_sb_info *sbi)
+ {
++#ifdef CONFIG_XIAOMI_ENHANCED_IOSTAT
++	mi_iostat_obj_destroy(sbi);
++#endif
+ 	kfree(sbi->iostat_io_lat);
+ }
+diff --git a/fs/f2fs/iostat.h b/fs/f2fs/iostat.h
+index 2025225b5..e9a0f0236 100644
+--- a/fs/f2fs/iostat.h
++++ b/fs/f2fs/iostat.h
+@@ -67,6 +67,27 @@ extern int f2fs_init_iostat_processing(void);
+ extern void f2fs_destroy_iostat_processing(void);
+ extern int f2fs_init_iostat(struct f2fs_sb_info *sbi);
+ extern void f2fs_destroy_iostat(struct f2fs_sb_info *sbi);
++
++#ifdef CONFIG_XIAOMI_ENHANCED_IOSTAT
++/*
++ * Vendor enhanced statistics (stock dash layout).  The per-device object is
++ * struct enhanced_iostat and lives in iostat.c; sysfs reaches it through
++ * f2fs_get_iostat().
++ */
++extern void *f2fs_get_iostat(struct f2fs_sb_info *sbi);
++extern bool mi_iostat_get_enable(void *iostat);
++extern void mi_iostat_set_enable(void *iostat, bool on);
++extern u64 mi_iostat_get_period_ns(void *iostat);
++extern void mi_iostat_set_period_ns(void *iostat, u64 ns);
++extern void mi_iostat_get_thresholds_ns(void *iostat, u64 ns[5]);
++extern void mi_iostat_set_thresholds_ns(void *iostat, const u64 ns[5]);
++extern size_t iostat_array_size(void);
++extern ssize_t iostat_daily_latency_show(struct f2fs_sb_info *sbi, char *buf);
++extern ssize_t iostat_window_latency_show(struct f2fs_sb_info *sbi, char *buf);
++extern ssize_t iostat_daily_stats_reset(struct f2fs_sb_info *sbi,
++		const char *buf, size_t len);
++extern void iostat_latency_stats_reset(struct f2fs_sb_info *sbi);
++#endif
+ #else
+ static inline void f2fs_update_iostat(struct f2fs_sb_info *sbi, struct inode *inode,
+ 		enum iostat_type type, unsigned long long io_bytes) {}
+diff --git a/fs/f2fs/namei.c b/fs/f2fs/namei.c
+index c33399ae4..289534c8a 100644
+--- a/fs/f2fs/namei.c
++++ b/fs/f2fs/namei.c
+@@ -20,6 +20,7 @@
+ #include "segment.h"
+ #include "xattr.h"
+ #include "acl.h"
++#include "iextent.h"
+ #include <trace/events/f2fs.h>
+ 
+ #undef CREATE_TRACE_POINTS
+@@ -73,6 +74,13 @@ static inline bool is_compress_extension(const unsigned char *s, const char *sub
+ 	return is_extension_exist(s, sub, true, true);
+ }
+ 
++#ifdef CONFIG_F2FS_INLINE_EXTENT
++static inline bool is_iext_extension(const unsigned char *s, const char *sub)
++{
++	return is_extension_exist(s, sub, true, true);
++}
++#endif
++
+ int f2fs_update_extension_list(struct f2fs_sb_info *sbi, const char *name,
+ 							bool hot, bool set)
+ {
+@@ -234,6 +242,42 @@ static void set_file_temperature(struct f2fs_sb_info *sbi, struct inode *inode,
+ 		file_set_hot(inode);
+ }
+ 
++#ifdef CONFIG_F2FS_INLINE_EXTENT
++static void set_iext_new_inode(struct f2fs_sb_info *sbi, struct inode *inode,
++				const unsigned char *name)
++{
++	struct f2fs_iext_info *iext_info = sbi->iext_info;
++	unsigned char (*ext)[F2FS_EXTENSION_LEN] = iext_info->extensions;
++	unsigned long flag;
++	int i;
++
++	if (f2fs_compressed_file(inode))
++		return;
++
++	if (S_ISDIR(inode->i_mode))
++		return;
++
++	if (!f2fs_iext_is_enable(sbi))
++		return;
++
++	/* This name comes only from normal files. */
++	if (!name)
++		return;
++
++	spin_lock_irqsave(&iext_info->iext_ext_lock, flag);
++	/* Mark wanting extension file as inline extent format. */
++	for (i = 0; i < iext_info->iext_ext_cnt; i++) {
++		if (is_iext_extension(name, ext[i])) {
++			F2FS_I(inode)->i_flags |= F2FS_EXTENT_FL;
++			spin_unlock_irqrestore(&iext_info->iext_ext_lock, flag);
++			f2fs_mark_inode_dirty_sync(inode, true);
++			return;
++		}
++	}
++	spin_unlock_irqrestore(&iext_info->iext_ext_lock, flag);
++}
++#endif
++
+ static struct inode *f2fs_new_inode(struct mnt_idmap *idmap,
+ 						struct inode *dir, umode_t mode,
+ 						const char *name)
+@@ -330,6 +374,10 @@ static struct inode *f2fs_new_inode(struct mnt_idmap *idmap,
+ 	/* Check compression first. */
+ 	set_compress_new_inode(sbi, dir, inode, name);
+ 
++#ifdef CONFIG_F2FS_INLINE_EXTENT
++	/* must be set after compress flag set. */
++	set_iext_new_inode(sbi, inode, name);
++#endif
+ 	/* Should enable inline_data after compression set */
+ 	if (test_opt(sbi, INLINE_DATA) && f2fs_may_inline_data(inode))
+ 		set_inode_flag(inode, FI_INLINE_DATA);
+diff --git a/fs/f2fs/node.c b/fs/f2fs/node.c
+index 662a61306..a54f99b77 100644
+--- a/fs/f2fs/node.c
++++ b/fs/f2fs/node.c
+@@ -18,6 +18,7 @@
+ #include "segment.h"
+ #include "xattr.h"
+ #include "iostat.h"
++#include "iextent.h"
+ #include <trace/events/f2fs.h>
+ 
+ #define on_f2fs_build_free_nids(nm_i) mutex_is_locked(&(nm_i)->build_lock)
+@@ -814,6 +815,7 @@ int f2fs_get_dnode_of_data(struct dnode_of_data *dn, pgoff_t index, int mode)
+ 	nid_t nids[4];
+ 	int level, i = 0;
+ 	int err = 0;
++	bool lock_ifolio = false;
+ 
+ 	level = get_node_path(dn->inode, index, offset, noffset);
+ 	if (level < 0)
+@@ -841,6 +843,8 @@ int f2fs_get_dnode_of_data(struct dnode_of_data *dn, pgoff_t index, int mode)
+ 		nids[1] = get_nid(parent, offset[0], true);
+ 	dn->inode_folio = nfolio[0];
+ 	dn->inode_folio_locked = true;
++	if (f2fs_iext_support_inline_extent(dn->inode, dn->inode_folio))
++		lock_ifolio = true;
+ 
+ 	/* get indirect or direct nodes */
+ 	for (i = 1; i <= level; i++) {
+@@ -883,8 +887,10 @@ int f2fs_get_dnode_of_data(struct dnode_of_data *dn, pgoff_t index, int mode)
+ 			done = true;
+ 		}
+ 		if (i == 1) {
+-			dn->inode_folio_locked = false;
+-			folio_unlock(parent);
++			if (!lock_ifolio) {
++				dn->inode_folio_locked = false;
++				folio_unlock(parent);
++			}
+ 		} else {
+ 			f2fs_folio_put(parent, true);
+ 		}
+@@ -894,7 +900,8 @@ int f2fs_get_dnode_of_data(struct dnode_of_data *dn, pgoff_t index, int mode)
+ 						NODE_TYPE_NON_INODE);
+ 			if (IS_ERR(nfolio[i])) {
+ 				err = PTR_ERR(nfolio[i]);
+-				f2fs_folio_put(nfolio[0], false);
++				f2fs_folio_put(nfolio[0],
++						dn->inode_folio_locked);
+ 				goto release_out;
+ 			}
+ 		}
+@@ -940,7 +947,7 @@ int f2fs_get_dnode_of_data(struct dnode_of_data *dn, pgoff_t index, int mode)
+ release_pages:
+ 	f2fs_folio_put(parent, true);
+ 	if (i > 1)
+-		f2fs_folio_put(nfolio[0], false);
++		f2fs_folio_put(nfolio[0], dn->inode_folio_locked);
+ release_out:
+ 	dn->inode_folio = NULL;
+ 	dn->node_folio = NULL;
+@@ -1189,6 +1196,7 @@ int f2fs_truncate_inode_blocks(struct inode *inode, pgoff_t from)
+ 	unsigned int nofs = 0;
+ 	struct dnode_of_data dn;
+ 	struct folio *folio;
++	bool lock_ifolio = false;
+ 
+ 	trace_f2fs_truncate_inode_blocks_enter(inode, from);
+ 
+@@ -1212,7 +1220,16 @@ int f2fs_truncate_inode_blocks(struct inode *inode, pgoff_t from)
+ 	}
+ 
+ 	set_new_dnode(&dn, inode, folio, NULL, 0);
+-	folio_unlock(folio);
++#ifdef CONFIG_F2FS_INLINE_EXTENT
++	if (f2fs_iext_support_inline_extent(inode, folio)) {
++		lock_ifolio = true;
++		f2fs_iext_truncate_from_blkaddr(inode, folio,
++				MAX(ADDRS_PER_INODE(inode), from));
++	} else
++#endif
++	{
++		folio_unlock(folio);
++	}
+ 
+ 	switch (level) {
+ 	case 0:
+@@ -1275,17 +1292,19 @@ int f2fs_truncate_inode_blocks(struct inode *inode, pgoff_t from)
+ 		if (err < 0)
+ 			goto fail;
+ 		if (offset[1] == 0 && get_nid(folio, offset[0], true)) {
+-			folio_lock(folio);
++			if (!lock_ifolio)
++				folio_lock(folio);
+ 			BUG_ON(!is_node_folio(folio));
+ 			set_nid(folio, offset[0], 0, true);
+-			folio_unlock(folio);
++			if (!lock_ifolio)
++				folio_unlock(folio);
+ 		}
+ 		offset[1] = 0;
+ 		offset[0]++;
+ 		nofs += err;
+ 	}
+ fail:
+-	f2fs_folio_put(folio, false);
++	f2fs_folio_put(folio, lock_ifolio);
+ 	trace_f2fs_truncate_inode_blocks_exit(inode, err);
+ 	return err > 0 ? 0 : err;
+ }
+@@ -1599,6 +1618,14 @@ static struct folio *__get_node_folio(struct f2fs_sb_info *sbi, pgoff_t nid,
+ 		err = -EFSBADCRC;
+ 		goto out_err;
+ 	}
++#ifdef CONFIG_F2FS_INLINE_EXTENT
++	if (IS_INODE(folio) &&
++			f2fs_iext_support_inline_extent(NULL, folio) &&
++			!f2fs_iext_sanity_check(folio)) {
++		err = -EINVAL;
++		goto out_err;
++	}
++#endif
+ page_hit:
+ 	err = f2fs_sanity_check_node_footer(sbi, folio, nid, ntype, false);
+ 	if (!err)
+@@ -3423,6 +3450,214 @@ static int init_free_nid_cache(struct f2fs_sb_info *sbi)
+ 	return 0;
+ }
+ 
++#ifdef CONFIG_F2FS_VIP_FILE
++/*
++ * VIP file priority (CONFIG_F2FS_VIP_FILE).
++ *
++ * Layout follows the stock dash kernel (verified against the factory BTF):
++ * struct f2fs_vip_manager keeps an ino-sorted array for the f2fs_iget lookup
++ * path and a small unsorted ring that new registrations land in, so the
++ * insert path does not have to memmove the sorted array on every ioctl.
++ * Registered files get FI_VIP_FILE and their read IO is submitted with
++ * IOPRIO_CLASS_RT.  The table is runtime state only and lives for the mount.
++ */
++
++/* 118 compares the partition size against 0x780000001, i.e. 30GiB + 1 byte */
++#define F2FS_VIP_MIN_CAPACITY	(30ULL * 1024 * 1024 * 1024)
++#define F2FS_VIP_MAX_ENTRIES	1000
++#define F2FS_VIP_UNSORTED_SIZE	128
++
++static bool f2fs_vip_capacity_ok(struct f2fs_sb_info *sbi)
++{
++	return (u64)le64_to_cpu(sbi->raw_super->block_count) <<
++			sbi->log_blocksize > F2FS_VIP_MIN_CAPACITY;
++}
++
++static void f2fs_init_vip_table(struct f2fs_sb_info *sbi)
++{
++	struct f2fs_vip_manager *vip = &NM_I(sbi)->vip;
++
++	spin_lock_init(&vip->lock);
++
++	if (!f2fs_vip_capacity_ok(sbi)) {
++		f2fs_warn(sbi, "VIP feature disabled (not data partition)");
++		return;
++	}
++
++	vip->capacity = F2FS_VIP_MAX_ENTRIES;
++	vip->unsorted_buf_size = F2FS_VIP_UNSORTED_SIZE;
++	vip->sorted = kvmalloc_array(vip->capacity,
++			sizeof(struct vip_inode_sorted), GFP_KERNEL);
++	vip->unsorted = kvmalloc_array(vip->unsorted_buf_size,
++			sizeof(struct vip_inode_unsorted), GFP_KERNEL);
++	if (!vip->sorted || !vip->unsorted) {
++		kvfree(vip->sorted);
++		kvfree(vip->unsorted);
++		vip->sorted = NULL;
++		vip->unsorted = NULL;
++		vip->capacity = 0;
++		vip->unsorted_buf_size = 0;
++		f2fs_warn(sbi, "VIP: alloc failed, feature disabled");
++		return;
++	}
++
++	vip->count = 0;
++	vip->unsorted_head = 0;
++	vip->unsorted_tail = 0;
++	vip->enabled = 0;
++	f2fs_info(sbi, "VIP: initialized, capacity=%u", vip->capacity);
++}
++
++/* Re-insert the unsorted ring into the sorted array, callers hold lock. */
++static void f2fs_vip_merge_unsorted(struct f2fs_vip_manager *vip)
++{
++	unsigned int i;
++
++	if (vip->unsorted_head == vip->unsorted_tail)
++		return;
++
++	for (i = vip->unsorted_head; i != vip->unsorted_tail;
++	     i = (i + 1) % vip->unsorted_buf_size) {
++		nid_t ino = vip->unsorted[i].ino;
++		unsigned int lo = 0, hi = vip->count;
++
++		if (vip->count >= vip->capacity)
++			break;
++
++		while (lo < hi) {
++			unsigned int mid = lo + ((hi - lo) >> 1);
++
++			if (vip->sorted[mid].ino < ino)
++				lo = mid + 1;
++			else
++				hi = mid;
++		}
++		if (lo < vip->count && vip->sorted[lo].ino == ino)
++			continue;
++
++		if (vip->count > lo)
++			memmove(&vip->sorted[lo + 1], &vip->sorted[lo],
++				(vip->count - lo) *
++				sizeof(struct vip_inode_sorted));
++		vip->sorted[lo].ino = ino;
++		vip->sorted[lo].unsorted_idx = i;
++		vip->count++;
++	}
++	vip->unsorted_head = vip->unsorted_tail;
++}
++
++/*
++ * Binary search ino in the sorted view.  Callers must hold vip->lock (or
++ * accept that a concurrent insert may still sit in the unsorted ring).
++ * Returns the entry index and sets *found on a hit.
++ */
++u32 f2fs_vip_bsearch(struct f2fs_sb_info *sbi, u32 ino, bool *found)
++{
++	struct f2fs_vip_manager *vip = &NM_I(sbi)->vip;
++	unsigned int lo = 0, hi = vip->count, i;
++
++	*found = false;
++
++	/* the unsorted ring is tiny and unsorted: just scan it */
++	for (i = vip->unsorted_head; i != vip->unsorted_tail;
++	     i = (i + 1) % vip->unsorted_buf_size) {
++		if (vip->unsorted[i].ino == ino) {
++			*found = true;
++			return i;
++		}
++	}
++
++	while (lo < hi) {
++		unsigned int mid = lo + ((hi - lo) >> 1);
++
++		if (vip->sorted[mid].ino < ino)
++			lo = mid + 1;
++		else
++			hi = mid;
++	}
++	if (lo < vip->count && vip->sorted[lo].ino == ino) {
++		*found = true;
++		return lo;
++	}
++	return 0;
++}
++
++/* Remove ino, callers must hold vip->lock. */
++int f2fs_vip_remove(struct f2fs_sb_info *sbi, u32 ino)
++{
++	struct f2fs_vip_manager *vip = &NM_I(sbi)->vip;
++	unsigned int i;
++	bool found = false;
++	u32 idx;
++
++	if (!vip->sorted || !vip->unsorted)
++		return -EOPNOTSUPP;
++
++	f2fs_vip_merge_unsorted(vip);
++	idx = f2fs_vip_bsearch(sbi, ino, &found);
++	if (!found)
++		return -ENOENT;
++
++	if (idx < vip->count - 1)
++		memmove(&vip->sorted[idx], &vip->sorted[idx + 1],
++			(vip->count - idx - 1) *
++			sizeof(struct vip_inode_sorted));
++	vip->count--;
++
++	/* drop the matching slot from the ring so it cannot come back */
++	for (i = vip->unsorted_head; i != vip->unsorted_tail;
++	     i = (i + 1) % vip->unsorted_buf_size) {
++		if (vip->unsorted[i].ino == ino) {
++			vip->unsorted[i].ino = vip->unsorted[vip->unsorted_head].ino;
++			vip->unsorted_head =
++				(vip->unsorted_head + 1) % vip->unsorted_buf_size;
++			break;
++		}
++	}
++	return 0;
++}
++
++/* Insert ino, callers must hold vip->lock. */
++int f2fs_vip_insert(struct f2fs_sb_info *sbi, u32 ino)
++{
++	struct f2fs_vip_manager *vip = &NM_I(sbi)->vip;
++	bool found = false;
++	unsigned int next;
++
++	if (!vip->sorted || !vip->unsorted)
++		return -EOPNOTSUPP;
++
++	if (vip->count >= vip->capacity)
++		return -ENOSPC;
++
++	f2fs_vip_bsearch(sbi, ino, &found);
++	if (found)
++		return -EEXIST;
++
++	next = (vip->unsorted_tail + 1) % vip->unsorted_buf_size;
++	if (next == vip->unsorted_head) {
++		/* ring full: fold into the sorted array first */
++		f2fs_vip_merge_unsorted(vip);
++		next = (vip->unsorted_tail + 1) % vip->unsorted_buf_size;
++		if (next == vip->unsorted_head)
++			return -ENOSPC;
++	}
++
++	vip->unsorted[vip->unsorted_tail].ino = ino;
++	vip->unsorted_tail = next;
++	return 0;
++}
++
++static void f2fs_destroy_vip_table(struct f2fs_sb_info *sbi)
++{
++	struct f2fs_vip_manager *vip = &NM_I(sbi)->vip;
++
++	kvfree(vip->sorted);
++	kvfree(vip->unsorted);
++	memset(vip, 0, sizeof(*vip));
++}
++#endif /* CONFIG_F2FS_VIP_FILE */
++
+ int f2fs_build_node_manager(struct f2fs_sb_info *sbi)
+ {
+ 	int err;
+@@ -3440,6 +3675,10 @@ int f2fs_build_node_manager(struct f2fs_sb_info *sbi)
+ 	if (err)
+ 		return err;
+ 
++#ifdef CONFIG_F2FS_VIP_FILE
++	f2fs_init_vip_table(sbi);
++#endif
++
+ 	/* load free nid status from nat_bits table */
+ 	load_free_nid_bitmap(sbi);
+ 
+@@ -3520,6 +3759,9 @@ void f2fs_destroy_node_manager(struct f2fs_sb_info *sbi)
+ 	kvfree(nm_i->nat_bits);
+ #ifdef CONFIG_F2FS_CHECK_FS
+ 	kfree(nm_i->nat_bitmap_mir);
++#endif
++#ifdef CONFIG_F2FS_VIP_FILE
++	f2fs_destroy_vip_table(sbi);
+ #endif
+ 	sbi->nm_info = NULL;
+ 	kfree(nm_i);
+@@ -3565,3 +3807,26 @@ void f2fs_destroy_node_manager_caches(void)
+ 	kmem_cache_destroy(free_nid_slab);
+ 	kmem_cache_destroy(nat_entry_slab);
+ }
++
++#ifdef CONFIG_F2FS_INLINE_EXTENT
++int f2fs_iext_data_blkaddr(struct inode *inode,
++			struct folio *node_folio, unsigned int offset,
++			block_t *blkaddr)
++{
++	int ret = -EINVAL;
++
++	if (IS_INODE(node_folio) &&
++			f2fs_iext_support_inline_extent(inode, node_folio)) {
++		block_t fofs = f2fs_start_bidx_of_node(
++						ofs_of_node(node_folio),
++						inode) + offset;
++		f2fs_bug_on(F2FS_I_SB(inode), fofs != offset);
++		f2fs_bug_on(F2FS_I_SB(inode), !folio_test_locked(node_folio));
++
++		ret = f2fs_iext_lookup_blkaddr(inode, node_folio, fofs, blkaddr,
++						NULL);
++		f2fs_bug_on(F2FS_I_SB(inode), ret);
++	}
++	return ret;
++}
++#endif
+diff --git a/fs/f2fs/node.h b/fs/f2fs/node.h
+index bcf2034e4..5ce95f3e4 100644
+--- a/fs/f2fs/node.h
++++ b/fs/f2fs/node.h
+@@ -255,6 +255,10 @@ static inline unsigned int ofs_of_node(const struct folio *node_folio)
+ 	return flag >> OFFSET_BIT_SHIFT;
+ }
+ 
++int f2fs_iext_data_blkaddr(struct inode *inode,
++			struct folio *node_folio, unsigned int offset,
++			block_t *blkaddr);
++
+ static inline __u64 cpver_of_node(const struct folio *node_folio)
+ {
+ 	struct f2fs_node *rn = F2FS_NODE(node_folio);
+diff --git a/fs/f2fs/recovery.c b/fs/f2fs/recovery.c
+index a26071f2b..dd123db70 100644
+--- a/fs/f2fs/recovery.c
++++ b/fs/f2fs/recovery.c
+@@ -12,6 +12,7 @@
+ #include "f2fs.h"
+ #include "node.h"
+ #include "segment.h"
++#include "iextent.h"
+ 
+ /*
+  * Roll forward recovery scenarios.
+@@ -664,6 +665,22 @@ static int do_recover_data(struct f2fs_sb_info *sbi, struct inode *inode,
+ 		}
+ 		goto out;
+ 	}
++#ifdef CONFIG_F2FS_INLINE_EXTENT
++	if (f2fs_iext_support_inline_extent(inode,
++			dn.inode_folio)) {
++		f2fs_bug_on(F2FS_I_SB(inode),
++				!dn.inode_folio_locked);
++		f2fs_bug_on(F2FS_I_SB(inode),
++				!folio_test_locked(dn.inode_folio));
++		f2fs_folio_wait_writeback(dn.inode_folio, NODE, true, true);
++		if (f2fs_iext_last_fofs(inode, dn.inode_folio) >=
++				ADDRS_PER_INODE(inode)) {
++			f2fs_iext_truncate_from_blkaddr(inode,
++					dn.inode_folio, ADDRS_PER_INODE(inode));
++			folio_mark_dirty(dn.inode_folio);
++		}
++	}
++#endif
+ 
+ 	f2fs_folio_wait_writeback(dn.node_folio, NODE, true, true);
+ 
+diff --git a/fs/f2fs/super.c b/fs/f2fs/super.c
+index 4aa843214..66f720f05 100644
+--- a/fs/f2fs/super.c
++++ b/fs/f2fs/super.c
+@@ -37,6 +37,7 @@
+ #include "xattr.h"
+ #include "gc.h"
+ #include "iostat.h"
++#include "iextent.h"
+ 
+ #define CREATE_TRACE_POINTS
+ #include <trace/events/f2fs.h>
+@@ -238,6 +239,7 @@ enum {
+ 	Opt_jqfmt,
+ 	Opt_checkpoint,
+ 	Opt_lookup_mode,
++	Opt_hybrid,
+ 	Opt_err,
+ };
+ 
+@@ -369,6 +371,7 @@ static const struct fs_parameter_spec f2fs_param_specs[] = {
+ 	fsparam_flag("age_extent_cache", Opt_age_extent_cache),
+ 	fsparam_enum("errors", Opt_errors, f2fs_param_errors),
+ 	fsparam_enum("lookup_mode", Opt_lookup_mode, f2fs_param_lookup_mode),
++	fsparam_u32("hybrid", Opt_hybrid),
+ 	{}
+ };
+ 
+@@ -1229,6 +1232,9 @@ static int f2fs_parse_param(struct fs_context *fc, struct fs_parameter *param)
+ 	case Opt_age_extent_cache:
+ 		ctx_set_opt(ctx, F2FS_MOUNT_AGE_EXTENT_CACHE);
+ 		break;
++	case Opt_hybrid:
++		F2FS_CTX_INFO(ctx).hybrid = result.uint_32;
++		break;
+ 	case Opt_errors:
+ 		F2FS_CTX_INFO(ctx).errors = result.uint_32;
+ 		ctx->spec_mask |= F2FS_SPEC_errors;
+@@ -2103,6 +2109,7 @@ static void f2fs_put_super(struct super_block *sb)
+ 	fscrypt_free_dummy_policy(&F2FS_OPTION(sbi).dummy_enc_policy);
+ 	destroy_percpu_info(sbi);
+ 	f2fs_destroy_iostat(sbi);
++	f2fs_xiaomi_destroy(sbi);
+ 	for (i = 0; i < NR_PAGE_TYPE; i++)
+ 		kfree(sbi->write_io[i]);
+ #if IS_ENABLED(CONFIG_UNICODE)
+@@ -5007,6 +5014,12 @@ static int f2fs_fill_super(struct super_block *sb, struct fs_context *fc)
+ 
+ 	sbi->sb = sb;
+ 
++#ifdef CONFIG_F2FS_INLINE_EXTENT
++	err = f2fs_iext_info_init(sbi);
++	if (err)
++		goto free_sbi;
++#endif
++
+ 	/* initialize locks within allocated memory */
+ 	init_f2fs_rwsem_trace(&sbi->gc_lock, sbi, LOCK_NAME_GC_LOCK);
+ 	mutex_init(&sbi->writepages);
+@@ -5128,6 +5141,8 @@ static int f2fs_fill_super(struct super_block *sb, struct fs_context *fc)
+ 	if (err)
+ 		goto free_bio_info;
+ 
++	f2fs_xiaomi_init(sbi);
++
+ 	err = init_percpu_info(sbi);
+ 	if (err)
+ 		goto free_iostat;
+@@ -5472,6 +5487,7 @@ static int f2fs_fill_super(struct super_block *sb, struct fs_context *fc)
+ 	destroy_percpu_info(sbi);
+ free_iostat:
+ 	f2fs_destroy_iostat(sbi);
++	f2fs_xiaomi_destroy(sbi);
+ free_bio_info:
+ 	for (i = 0; i < NR_PAGE_TYPE; i++)
+ 		kfree(sbi->write_io[i]);
+@@ -5492,6 +5508,9 @@ static int f2fs_fill_super(struct super_block *sb, struct fs_context *fc)
+ free_sbi:
+ #ifdef CONFIG_DEBUG_LOCK_ALLOC
+ 	lockdep_unregister_key(&sbi->cp_global_sem_key);
++#endif
++#ifdef CONFIG_F2FS_INLINE_EXTENT
++	f2fs_iext_info_destroy(sbi);
+ #endif
+ 	kfree(sbi);
+ 	sb->s_fs_info = NULL;
+@@ -5576,6 +5595,9 @@ static void kill_f2fs_super(struct super_block *sb)
+ 		destroy_device_list(sbi);
+ #ifdef CONFIG_DEBUG_LOCK_ALLOC
+ 		lockdep_unregister_key(&sbi->cp_global_sem_key);
++#endif
++#ifdef CONFIG_F2FS_INLINE_EXTENT
++		f2fs_iext_info_destroy(sbi);
+ #endif
+ 		kfree(sbi);
+ 		sb->s_fs_info = NULL;
+diff --git a/fs/f2fs/sysfs.c b/fs/f2fs/sysfs.c
+index 70b2e9be8..8476ce7b8 100644
+--- a/fs/f2fs/sysfs.c
++++ b/fs/f2fs/sysfs.c
+@@ -18,6 +18,8 @@
+ #include "segment.h"
+ #include "gc.h"
+ #include "iostat.h"
++#include "xiaomi.h"
++#include "iextent.h"
+ #include <trace/events/f2fs.h>
+ 
+ static struct proc_dir_entry *f2fs_proc_root;
+@@ -40,6 +42,9 @@ enum {
+ 	RESERVED_BLOCKS,	/* struct f2fs_sb_info */
+ 	CPRC_INFO,	/* struct ckpt_req_control */
+ 	ATGC_INFO,	/* struct atgc_management */
++#ifdef CONFIG_F2FS_INLINE_EXTENT
++	INLINE_EXTENT,		/* struct f2fs_iext_info */
++#endif
+ };
+ 
+ static const char *gc_mode_names[MAX_GC_MODE] = {
+@@ -98,9 +103,238 @@ static unsigned char *__struct_ptr(struct f2fs_sb_info *sbi, int struct_type)
+ 		return (unsigned char *)&sbi->cprc_info;
+ 	else if (struct_type == ATGC_INFO)
+ 		return (unsigned char *)&sbi->am;
++#ifdef CONFIG_F2FS_INLINE_EXTENT
++	else if (struct_type == INLINE_EXTENT)
++		return (unsigned char *)sbi->iext_info;
++#endif
+ 	return NULL;
+ }
+ 
++
++#ifdef CONFIG_XIAOMI_ENHANCED_IOSTAT
++static ssize_t en_iostat_enable_show(struct f2fs_attr *a,
++		struct f2fs_sb_info *sbi, char *buf)
++{
++	void *obj = f2fs_get_iostat(sbi);
++
++	if (!obj)
++		return -EINVAL;
++	return sysfs_emit(buf, "%d\n", mi_iostat_get_enable(obj) ? 1 : 0);
++}
++
++static ssize_t en_iostat_enable_store(struct f2fs_attr *a,
++		struct f2fs_sb_info *sbi, const char *buf, size_t len)
++{
++	void *obj = f2fs_get_iostat(sbi);
++	unsigned long long v;
++	int ret;
++
++	ret = kstrtoull(skip_spaces(buf), 0, &v);
++	if (ret)
++		return ret;
++	if (!obj || v > 1)
++		return -EINVAL;
++
++	mi_iostat_set_enable(obj, v != 0);
++	if (v == 0)
++		iostat_latency_stats_reset(sbi);
++	return len;
++}
++
++static ssize_t iostat_window_period_s_show(struct f2fs_attr *a,
++		struct f2fs_sb_info *sbi, char *buf)
++{
++	void *obj = f2fs_get_iostat(sbi);
++
++	if (!obj)
++		return -EINVAL;
++	return sysfs_emit(buf, "%llu\n",
++			mi_iostat_get_period_ns(obj) / 1000000000ULL);
++}
++
++static ssize_t iostat_window_period_s_store(struct f2fs_attr *a,
++		struct f2fs_sb_info *sbi, const char *buf, size_t len)
++{
++	void *obj = f2fs_get_iostat(sbi);
++	unsigned long long v;
++	int ret;
++
++	ret = kstrtoull(skip_spaces(buf), 0, &v);
++	if (ret)
++		return ret;
++	if (!obj)
++		return -EINVAL;
++	mi_iostat_set_period_ns(obj, v * 1000000000ULL);
++	return len;
++}
++
++static ssize_t iostat_latency_threshold_ms_show(struct f2fs_attr *a,
++		struct f2fs_sb_info *sbi, char *buf)
++{
++	void *obj = f2fs_get_iostat(sbi);
++	u64 thresholds[5];
++	unsigned int i;
++
++	if (!obj)
++		return -EINVAL;
++	mi_iostat_get_thresholds_ns(obj, thresholds);
++	for (i = 0; i < 5; i++)
++		thresholds[i] /= 1000000ULL;
++	return sysfs_emit(buf, "%llu,%llu,%llu,%llu,%llu\n",
++			thresholds[0], thresholds[1], thresholds[2],
++			thresholds[3], thresholds[4]);
++}
++
++static ssize_t iostat_latency_threshold_ms_store(struct f2fs_attr *a,
++		struct f2fs_sb_info *sbi, const char *buf, size_t len)
++{
++	void *obj = f2fs_get_iostat(sbi);
++	unsigned long long v[5];
++	u64 ns[5];
++	char *p, *token;
++	unsigned int i;
++
++	if (!obj)
++		return -EINVAL;
++	p = strim((char *)buf);
++	for (i = 0; i < 5; i++) {
++		token = strsep(&p, ",");
++		if (!token)
++			return -EINVAL;
++		if (kstrtoull(token, 10, &v[i]))
++			return -EINVAL;
++	}
++	if (p)	/* exactly five comma separated values */
++		return -EINVAL;
++	for (i = 0; i < 5; i++)
++		ns[i] = v[i] * 1000000ULL;
++	mi_iostat_set_thresholds_ns(obj, ns);
++	return len;
++}
++
++static ssize_t f2fs_iostat_daily_latency_show(struct f2fs_attr *a,
++		struct f2fs_sb_info *sbi, char *buf)
++{
++	return iostat_daily_latency_show(sbi, buf);
++}
++
++static ssize_t f2fs_iostat_daily_latency_store(struct f2fs_attr *a,
++		struct f2fs_sb_info *sbi, const char *buf, size_t len)
++{
++	return iostat_daily_stats_reset(sbi, buf, len);
++}
++
++static ssize_t f2fs_iostat_window_latency_show(struct f2fs_attr *a,
++		struct f2fs_sb_info *sbi, char *buf)
++{
++	return iostat_window_latency_show(sbi, buf);
++}
++
++static ssize_t f2fs_iostat_window_latency_store(struct f2fs_attr *a,
++		struct f2fs_sb_info *sbi, const char *buf, size_t len)
++{
++	return iostat_daily_stats_reset(sbi, buf, len);
++}
++
++/*
++ * Not static: the stock dash kernel keeps these two attribute records as
++ * global data symbols (D), and matching that keeps the symbol surface aligned
++ * even though nothing outside this file references them today.
++ */
++#define F2FS_XIAOMI_IOSTAT_ATTR(_name, _mode, _show, _store)	\
++struct f2fs_attr f2fs_attr_##_name = {				\
++	.attr = {.name = __stringify(_name), .mode = _mode },	\
++	.show	= _show,						\
++	.store	= _store,						\
++}
++
++F2FS_XIAOMI_IOSTAT_ATTR(en_iostat_enable, 0644,
++		en_iostat_enable_show, en_iostat_enable_store);
++F2FS_XIAOMI_IOSTAT_ATTR(iostat_window_period_s, 0644,
++		iostat_window_period_s_show, iostat_window_period_s_store);
++F2FS_XIAOMI_IOSTAT_ATTR(iostat_latency_threshold_ms, 0644,
++		iostat_latency_threshold_ms_show, iostat_latency_threshold_ms_store);
++F2FS_XIAOMI_IOSTAT_ATTR(iostat_daily_latency, 0644,
++		f2fs_iostat_daily_latency_show, f2fs_iostat_daily_latency_store);
++F2FS_XIAOMI_IOSTAT_ATTR(iostat_window_latency, 0644,
++		f2fs_iostat_window_latency_show, f2fs_iostat_window_latency_store);
++#endif /* CONFIG_XIAOMI_ENHANCED_IOSTAT */
++
++#ifdef CONFIG_F2FS_FS_HYBRID_UFS
++static ssize_t hybrid_show(struct f2fs_attr *a,
++		struct f2fs_sb_info *sbi, char *buf)
++{
++	return sysfs_emit(buf, "%d\n", f2fs_hw_support_hybrid(sbi) ? 1 : 0);
++}
++
++static ssize_t hybrid_store(struct f2fs_attr *a,
++		struct f2fs_sb_info *sbi, const char *buf, size_t len)
++{
++	unsigned long t;
++	int ret;
++
++	ret = kstrtoul(skip_spaces(buf), 0, &t);
++	if (ret)
++		return ret;
++	/* This device has no paired ext LUN, so enabling is not supported. */
++	if (t != 0)
++		return -EOPNOTSUPP;
++	f2fs_disable_hybrid(sbi);
++	return len;
++}
++
++static ssize_t hybrid_free_ratio_show(struct f2fs_attr *a,
++		struct f2fs_sb_info *sbi, char *buf)
++{
++	return sysfs_emit(buf, "%u\n", sbi->hi.free_ratio);
++}
++
++static ssize_t hybrid_free_ratio_store(struct f2fs_attr *a,
++		struct f2fs_sb_info *sbi, const char *buf, size_t len)
++{
++	unsigned long t;
++	int ret;
++
++	ret = kstrtoul(skip_spaces(buf), 0, &t);
++	if (ret)
++		return ret;
++	if (t > 100)
++		return -EINVAL;
++	sbi->hi.free_ratio = t;
++	return len;
++}
++
++static ssize_t hybrid_die_info_show(struct f2fs_attr *a,
++		struct f2fs_sb_info *sbi, char *buf)
++{
++	return sysfs_emit(buf,
++		"main start=%u segno=%u secno=%u len=%u free=%u "
++		"free_segs=%u dirty_segs=%u gc_count=%llu\n"
++		"ext start=%u segno=%u secno=%u len=%u free=%u "
++		"free_segs=%u dirty_segs=%u gc_count=%llu\n",
++		sbi->hi.main.start, sbi->hi.main.start_segno,
++		sbi->hi.main.start_secno, sbi->hi.main.len,
++		sbi->hi.main.free, sbi->hi.main.free_segs,
++		sbi->hi.main.dirty_segs, sbi->hi.main.gc_count,
++		sbi->hi.ext.start, sbi->hi.ext.start_segno,
++		sbi->hi.ext.start_secno, sbi->hi.ext.len,
++		sbi->hi.ext.free, sbi->hi.ext.free_segs,
++		sbi->hi.ext.dirty_segs, sbi->hi.ext.gc_count);
++}
++
++#define F2FS_XIAOMI_HYBRID_ATTR(_name, _mode, _show, _store)	\
++static struct f2fs_attr f2fs_attr_##_name = {			\
++	.attr = {.name = __stringify(_name), .mode = _mode },	\
++	.show	= _show,						\
++	.store	= _store,						\
++}
++
++F2FS_XIAOMI_HYBRID_ATTR(hybrid, 0644, hybrid_show, hybrid_store);
++F2FS_XIAOMI_HYBRID_ATTR(hybrid_free_ratio, 0644,
++		hybrid_free_ratio_show, hybrid_free_ratio_store);
++F2FS_XIAOMI_HYBRID_ATTR(hybrid_die_info, 0444, hybrid_die_info_show, NULL);
++#endif /* CONFIG_F2FS_FS_HYBRID_UFS */
++
+ static ssize_t dirty_segments_show(struct f2fs_attr *a,
+ 		struct f2fs_sb_info *sbi, char *buf)
+ {
+@@ -405,6 +639,22 @@ static ssize_t f2fs_sbi_show(struct f2fs_attr *a,
+ 		return len;
+ 	}
+ 
++#ifdef CONFIG_F2FS_INLINE_EXTENT
++	if (!strcmp(a->attr.name, "inline_extent_extension_list")) {
++		struct f2fs_iext_info *iext_info = sbi->iext_info;
++		__u8 (*extlist)[F2FS_EXTENSION_LEN] = iext_info->extensions;
++		int len = 0, i;
++		unsigned long flag;
++
++		spin_lock_irqsave(&iext_info->iext_ext_lock, flag);
++		for (i = 0; i < iext_info->iext_ext_cnt; i++)
++			len += sysfs_emit_at(buf, len, "%s\n", extlist[i]);
++		spin_unlock_irqrestore(&iext_info->iext_ext_lock, flag);
++
++		return len;
++	}
++#endif
++
+ 	if (!strcmp(a->attr.name, "ckpt_thread_ioprio")) {
+ 		struct ckpt_req_control *cprc = &sbi->cprc_info;
+ 		int class = IOPRIO_PRIO_CLASS(cprc->ckpt_thread_ioprio);
+@@ -535,6 +785,25 @@ static ssize_t __sbi_store(struct f2fs_attr *a,
+ 		return ret ? ret : count;
+ 	}
+ 
++#ifdef CONFIG_F2FS_INLINE_EXTENT
++	if (!strcmp(a->attr.name, "inline_extent_extension_list")) {
++		const char *name = strim((char *)buf);
++		bool set = true;
++
++		if (*name == '!') {
++			name++;
++			set = false;
++		}
++
++		if (!strlen(name) || strlen(name) >= F2FS_EXTENSION_LEN)
++			return -EINVAL;
++
++		ret = f2fs_iext_update_extension_list(sbi, name, set);
++
++		return ret ? ret : count;
++	}
++#endif
++
+ 	if (!strcmp(a->attr.name, "ckpt_thread_ioprio")) {
+ 		const char *name = strim((char *)buf);
+ 		struct ckpt_req_control *cprc = &sbi->cprc_info;
+@@ -810,8 +1079,20 @@ static ssize_t __sbi_store(struct f2fs_attr *a,
+ 	}
+ 
+ 	if (!strcmp(a->attr.name, "gc_pin_file_thresh")) {
++		/*
++		 * DASH-EXTM-COMPAT (2026-11-24): vendor ExtM's
++		 * system_perf_init writes -1 (4294967295) here to mean "no
++		 * limit".  6.6.144 fixed the attribute-name typo above, which
++		 * made this range check effective and turned that write into
++		 * -EINVAL; the vendor userspace then falls back from dm-linear
++		 * to loop for zram writeback.  Clamp instead of rejecting to
++		 * keep the 6.6.143/stock behaviour (the value landed in this
++		 * unsigned short as 65535 then).
++		 * REMOVE once Xiaomi/upstream no longer writes an out-of-range
++		 * value here; grep for DASH-EXTM-COMPAT.
++		 */
+ 		if (t > MAX_GC_FAILED_PINNED_FILES)
+-			return -EINVAL;
++			t = MAX_GC_FAILED_PINNED_FILES;
+ 		sbi->gc_pin_file_threshold = t;
+ 		return count;
+ 	}
+@@ -1193,6 +1474,43 @@ static struct f2fs_attr f2fs_attr_##name = __ATTR(name, 0444, name##_show, NULL)
+ #define NM_INFO_GENERAL_RW_ATTR(elname)				\
+ 	NM_INFO_RW_ATTR(elname, elname)
+ 
++#ifdef CONFIG_F2FS_VIP_FILE
++/*
++ * vip_file_enable exposes the per-mount gate.  The manager struct is embedded
++ * in f2fs_nm_info, so the attribute is wired through a small accessor pair
++ * rather than a plain offset into the nm_info layout.
++ */
++static ssize_t vip_file_enable_show(struct f2fs_attr *a,
++		struct f2fs_sb_info *sbi, char *buf)
++{
++	return sysfs_emit(buf, "%u\n", NM_I(sbi)->vip.enabled);
++}
++
++static ssize_t vip_file_enable_store(struct f2fs_attr *a,
++		struct f2fs_sb_info *sbi, const char *buf, size_t len)
++{
++	struct f2fs_vip_manager *vip = &NM_I(sbi)->vip;
++	unsigned long t;
++	int ret;
++
++	ret = kstrtoul(skip_spaces(buf), 0, &t);
++	if (ret)
++		return ret;
++	if (t > 1)
++		return -EINVAL;
++	spin_lock(&vip->lock);
++	vip->enabled = t;
++	spin_unlock(&vip->lock);
++	return len;
++}
++
++static struct f2fs_attr f2fs_attr_vip_file_enable = {
++	.attr = {.name = __stringify(vip_file_enable), .mode = 0644 },
++	.show	= vip_file_enable_show,
++	.store	= vip_file_enable_store,
++};
++#endif
++
+ #define F2FS_SBI_RW_ATTR(name, elname)				\
+ 	F2FS_RW_ATTR(F2FS_SBI, f2fs_sb_info, name, elname)
+ 
+@@ -1257,6 +1575,11 @@ NM_INFO_GENERAL_RW_ATTR(dirty_nats_ratio);
+ 
+ /* F2FS_SBI ATTR */
+ F2FS_RW_ATTR(F2FS_SBI, f2fs_super_block, extension_list, extension_list);
++#ifdef CONFIG_F2FS_INLINE_EXTENT
++F2FS_RW_ATTR(INLINE_EXTENT, f2fs_iext_info, inline_extent_extension_list,
++			extensions);
++F2FS_RW_ATTR(INLINE_EXTENT, f2fs_iext_info, inline_extent_enable, iext_enable);
++#endif
+ F2FS_SBI_RW_ATTR(gc_idle, gc_mode);
+ F2FS_SBI_RW_ATTR(gc_urgent, gc_mode);
+ F2FS_SBI_RW_ATTR(cp_interval, interval_time[CP_TIME]);
+@@ -1452,11 +1775,30 @@ static struct attribute *f2fs_attrs[] = {
+ #ifdef CONFIG_F2FS_IOSTAT
+ 	ATTR_LIST(iostat_enable),
+ 	ATTR_LIST(iostat_period_ms),
++#endif
++#ifdef CONFIG_XIAOMI_ENHANCED_IOSTAT
++	ATTR_LIST(en_iostat_enable),
++	ATTR_LIST(iostat_window_period_s),
++	ATTR_LIST(iostat_latency_threshold_ms),
++	ATTR_LIST(iostat_window_latency),
++	ATTR_LIST(iostat_daily_latency),
++#endif
++#ifdef CONFIG_F2FS_VIP_FILE
++	ATTR_LIST(vip_file_enable),
++#endif
++#ifdef CONFIG_F2FS_FS_HYBRID_UFS
++	ATTR_LIST(hybrid),
++	ATTR_LIST(hybrid_free_ratio),
++	ATTR_LIST(hybrid_die_info),
+ #endif
+ 	ATTR_LIST(readdir_ra),
+ 	ATTR_LIST(max_io_bytes),
+ 	ATTR_LIST(gc_pin_file_thresh),
+ 	ATTR_LIST(extension_list),
++#ifdef CONFIG_F2FS_INLINE_EXTENT
++	ATTR_LIST(inline_extent_extension_list),
++	ATTR_LIST(inline_extent_enable),
++#endif
+ #ifdef CONFIG_F2FS_FAULT_INJECTION
+ 	ATTR_LIST(inject_rate),
+ 	ATTR_LIST(inject_type),
+diff --git a/fs/f2fs/xiaomi.c b/fs/f2fs/xiaomi.c
+new file mode 100644
+index 000000000..dbba40910
+--- /dev/null
++++ b/fs/f2fs/xiaomi.c
+@@ -0,0 +1,63 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Xiaomi F2FS integration factory.
++ *
++ * Most of the vendor functionality is compiled into its natural home instead
++ * of this file: the enhanced I/O latency statistics live in fs/f2fs/iostat.c
++ * and the VIP file table lives in fs/f2fs/node.c, both guarded by their own
++ * Kconfig symbols.  What is left here is the per-mount wiring plus the hybrid
++ * UFS allocator stub.
++ */
++
++#include <linux/kernel.h>
++#include <linux/string.h>
++#include <linux/f2fs_fs.h>
++
++#include "f2fs.h"
++#include "xiaomi.h"
++
++void f2fs_xiaomi_init(struct f2fs_sb_info *sbi)
++{
++#ifdef CONFIG_F2FS_FS_HYBRID_UFS
++	f2fs_xiaomi_hybrid_init(sbi);
++#endif
++}
++
++void f2fs_xiaomi_destroy(struct f2fs_sb_info *sbi)
++{
++}
++
++#ifdef CONFIG_F2FS_FS_HYBRID_UFS
++/*
++ * The stock allocator needs a paired "ext" UFS LUN and a matching block-layer
++ * hybrid driver.  Neither interface exists in AOSP GKI, and guessing it could
++ * misdirect writes.  Report no capability so F2FS always uses the normal
++ * allocator and remains usable with ordinary single-device UFS layouts.
++ */
++bool f2fs_hw_support_hybrid(struct f2fs_sb_info *sbi)
++{
++	return false;
++}
++
++void f2fs_hw_hybrid_get_avail(struct f2fs_sb_info *sbi, u64 *main_avail,
++			      u64 *ext_avail)
++{
++	*main_avail = 0;
++	*ext_avail = 0;
++}
++
++void f2fs_disable_hybrid(struct f2fs_sb_info *sbi)
++{
++	sbi->hi.main.len = 0;
++	sbi->hi.ext.len = 0;
++}
++
++void f2fs_xiaomi_hybrid_init(struct f2fs_sb_info *sbi)
++{
++	memset(&sbi->hi, 0, sizeof(sbi->hi));
++	sbi->hi.free_ratio = 10;
++	sbi->hi.gc_threshold = 90;
++	sbi->hi.main_new_seg_ratio = 70;
++	sbi->hi.ext_new_seg_ratio = 30;
++}
++#endif /* CONFIG_F2FS_FS_HYBRID_UFS */
+diff --git a/fs/f2fs/xiaomi.h b/fs/f2fs/xiaomi.h
+new file mode 100644
+index 000000000..00cabc99d
+--- /dev/null
++++ b/fs/f2fs/xiaomi.h
+@@ -0,0 +1,111 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _F2FS_XIAOMI_H
++#define _F2FS_XIAOMI_H
++
++#include <linux/atomic.h>
++#include <linux/errno.h>
++#include <linux/spinlock.h>
++#include <linux/types.h>
++
++struct f2fs_sb_info;
++
++void f2fs_xiaomi_init(struct f2fs_sb_info *sbi);
++void f2fs_xiaomi_destroy(struct f2fs_sb_info *sbi);
++
++/*
++ * Enhanced I/O latency statistics (CONFIG_XIAOMI_ENHANCED_IOSTAT) follow the
++ * vendor layout: the per-device state lives in fs/f2fs/iostat.c, keyed off
++ * s_bdev->bd_dev, and is reached through the helpers declared there.  Nothing
++ * is stored in f2fs_sb_info.
++ */
++
++/*
++ * VIP file priority (CONFIG_F2FS_VIP_FILE).  The vendor implementation keeps
++ * an ino sorted array plus a slot map inside struct f2fs_nm_info; these are
++ * the accessors used by f2fs_iget and the IOC_SET_VIP_FILE ioctl.  Callers
++ * must hold vip_lock, which is why none of these take it internally.
++ */
++#ifdef CONFIG_F2FS_VIP_FILE
++u32 f2fs_vip_bsearch(struct f2fs_sb_info *sbi, u32 ino, bool *found);
++int f2fs_vip_insert(struct f2fs_sb_info *sbi, u32 ino);
++int f2fs_vip_remove(struct f2fs_sb_info *sbi, u32 ino);
++#else
++static inline u32 f2fs_vip_bsearch(struct f2fs_sb_info *sbi, u32 ino,
++				   bool *found)
++{
++	*found = false;
++	return 0;
++}
++static inline int f2fs_vip_insert(struct f2fs_sb_info *sbi, u32 ino)
++{
++	return -EOPNOTSUPP;
++}
++static inline int f2fs_vip_remove(struct f2fs_sb_info *sbi, u32 ino)
++{
++	return -EOPNOTSUPP;
++}
++#endif
++
++/*
++ * Hybrid UFS allocation (CONFIG_F2FS_FS_HYBRID_UFS).  The stock allocator
++ * needs a paired "ext" UFS LUN plus a block-layer hybrid driver; AOSP GKI has
++ * neither, so the capability query reports false and F2FS keeps using the
++ * normal allocator on a single-LUN device.
++ */
++/*
++ * Per-die allocation bookkeeping, matching struct f2fs_die_info in the factory
++ * BTF (72 bytes each).  The wbt/rbt/dbt counters track write/read/discard bytes
++ * per die and gc_type_count splits GC writes by foreground/background.
++ */
++struct f2fs_die_info {
++	u32 start;			/* block_t: block address of the die */
++	unsigned int start_segno;
++	unsigned int start_secno;
++	unsigned int len;
++	unsigned int free;
++	unsigned int free_segs;
++	unsigned int dirty_segs;
++	unsigned int gc_selected_count;
++	uint64_t gc_count;
++	atomic64_t wbt;
++	atomic64_t rbt;
++	atomic64_t dbt;
++	unsigned int gc_type_count[2];
++};
++
++/* alias kept so the existing hybrid call sites keep compiling */
++#define f2fs_hybrid_die f2fs_die_info
++
++struct f2fs_hybrid_info {
++	struct f2fs_die_info main;
++	struct f2fs_die_info ext;
++	unsigned int free_ratio;
++	unsigned int gc_threshold;
++	uint64_t large_file_threshold;
++	unsigned int main_new_seg_ratio;
++	unsigned int ext_new_seg_ratio;
++	unsigned int gc_alloc_mode[5];
++};
++
++#ifdef CONFIG_F2FS_FS_HYBRID_UFS
++void f2fs_xiaomi_hybrid_init(struct f2fs_sb_info *sbi);
++bool f2fs_hw_support_hybrid(struct f2fs_sb_info *sbi);
++void f2fs_hw_hybrid_get_avail(struct f2fs_sb_info *sbi, u64 *main_avail,
++			      u64 *ext_avail);
++void f2fs_disable_hybrid(struct f2fs_sb_info *sbi);
++#else
++static inline void f2fs_xiaomi_hybrid_init(struct f2fs_sb_info *sbi) {}
++static inline bool f2fs_hw_support_hybrid(struct f2fs_sb_info *sbi)
++{
++	return false;
++}
++static inline void f2fs_hw_hybrid_get_avail(struct f2fs_sb_info *sbi,
++		u64 *main_avail, u64 *ext_avail)
++{
++	*main_avail = 0;
++	*ext_avail = 0;
++}
++static inline void f2fs_disable_hybrid(struct f2fs_sb_info *sbi) {}
++#endif
++
++#endif /* _F2FS_XIAOMI_H */
+diff --git a/include/uapi/linux/f2fs.h b/include/uapi/linux/f2fs.h
+index 795e26258..9f6bb78b9 100644
+--- a/include/uapi/linux/f2fs.h
++++ b/include/uapi/linux/f2fs.h
+@@ -46,6 +46,13 @@
+ #define F2FS_IOC_GET_DEV_ALIAS_FILE	_IOR(F2FS_IOCTL_MAGIC, 26, __u32)
+ #define F2FS_IOC_IO_PRIO		_IOW(F2FS_IOCTL_MAGIC, 27, __u32)
+ 
++/*
++ * Register (arg != 0) or unregister (arg == 0) the file as a VIP file so that
++ * its read IO is submitted with IOPRIO_CLASS_RT.  Same command number the
++ * stock dash kernel uses.
++ */
++#define F2FS_IOC_SET_VIP_FILE		_IOW(F2FS_IOCTL_MAGIC, 0xc8, __u32)
++
+ /*
+  * should be same as XFS_IOC_GOINGDOWN.
+  * Flags for going down operation used by FS_IOC_GOINGDOWN
