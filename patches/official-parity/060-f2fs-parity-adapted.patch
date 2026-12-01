@@ -3734,6 +3734,96 @@ index 000000000..00cabc99d
 +#endif
 +
 +#endif /* _F2FS_XIAOMI_H */
+diff --git a/include/trace/events/f2fs.h b/include/trace/events/f2fs.h
+index 6da42db60..525d1274d 100644
+--- a/include/trace/events/f2fs.h
++++ b/include/trace/events/f2fs.h
+@@ -2623,6 +2623,85 @@ TRACE_EVENT(f2fs_fault_report,
+ 		__entry->data)
+ );
+ 
++TRACE_EVENT(f2fs_iext_lookup_blkaddr_start,
++
++	TP_PROTO(struct inode *inode, unsigned int pgofs),
++
++	TP_ARGS(inode, pgofs),
++
++	TP_STRUCT__entry(
++		__field(u64,	ino)
++		__field(dev_t,	dev)
++		__field(unsigned int, pgofs)
++	),
++
++	TP_fast_assign(
++		__entry->dev = inode->i_sb->s_dev;
++		__entry->ino = inode->i_ino;
++		__entry->pgofs = pgofs;
++	),
++
++	TP_printk("dev = (%d,%d), ino = %llu, pgofs = %u",
++		show_dev_ino(__entry),
++		__entry->pgofs)
++);
++
++TRACE_EVENT(f2fs_iext_lookup_blkaddr_end,
++
++	TP_PROTO(struct inode *inode, unsigned int pgofs, block_t blkaddr,
++						unsigned int len),
++
++	TP_ARGS(inode, pgofs, blkaddr, len),
++
++	TP_STRUCT__entry(
++		__field(u64,	ino)
++		__field(dev_t,	dev)
++		__field(unsigned int, pgofs)
++		__field(u32, blk)
++		__field(unsigned int, len)
++	),
++
++	TP_fast_assign(
++		__entry->dev = inode->i_sb->s_dev;
++		__entry->ino = inode->i_ino;
++		__entry->pgofs = pgofs;
++		__entry->blk = blkaddr;
++		__entry->len = len;
++	),
++
++	TP_printk("dev = (%d,%d), ino = %llu, pgofs = %u, blkaddr = %u, len = %u",
++		show_dev_ino(__entry),
++		__entry->pgofs,
++		__entry->blk,
++		__entry->len)
++);
++
++TRACE_EVENT(f2fs_iext_update_data_blkaddr,
++
++	TP_PROTO(struct inode *inode, unsigned int pgofs, block_t blkaddr),
++
++	TP_ARGS(inode, pgofs, blkaddr),
++
++	TP_STRUCT__entry(
++		__field(u64,	ino)
++		__field(dev_t,	dev)
++		__field(unsigned int, pgofs)
++		__field(u32, blk)
++	),
++
++	TP_fast_assign(
++		__entry->dev = inode->i_sb->s_dev;
++		__entry->ino = inode->i_ino;
++		__entry->pgofs = pgofs;
++		__entry->blk = blkaddr;
++	),
++
++	TP_printk("dev = (%d,%d), ino = %llu, pgofs = %u, blkaddr = %u",
++		show_dev_ino(__entry),
++		__entry->pgofs,
++		__entry->blk)
++);
++
+ #endif /* _TRACE_F2FS_H */
+ 
+  /* This part must be outside protection */
 diff --git a/include/uapi/linux/f2fs.h b/include/uapi/linux/f2fs.h
 index 795e26258..9f6bb78b9 100644
 --- a/include/uapi/linux/f2fs.h
