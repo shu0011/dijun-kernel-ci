@@ -216,6 +216,19 @@ for k in KSU KSU_SUSFS MODULE_SCMVERSION RUST ASHMEM KALLSYMS_ALL; do
     enable_cfg "$k" "$SRC/.config"
 done
 
+# tristate 项：官方是 =m（Rust 版 binder 驱动）。enable_cfg 只写 =y，这里单独处理。
+enable_cfg_m() {
+    local k="$1" f="$2"
+    [ -e "$f" ] || return 0
+    if grep -q "^# CONFIG_${k} is not set" "$f"; then
+        sed -i "s|^# CONFIG_${k} is not set|CONFIG_${k}=m|" "$f"
+    elif grep -q "^CONFIG_${k}=n$" "$f"; then
+        sed -i "s|^CONFIG_${k}=n$|CONFIG_${k}=m|" "$f"
+    elif ! grep -q "^CONFIG_${k}=" "$f"; then
+        echo "CONFIG_${k}=m" >> "$f"
+    fi
+}
+
 # 诊断开关：DIAG_NO_PANIC=1 时关掉 CONFIG_PANIC_ON_OOPS。
 # 默认配置下 oops 会立刻 panic 并重启，日志来不及落地；关掉后内核带伤活着，
 # 可以从 adb 把完整栈拉出来。只用于定位，不要用于交付。
@@ -246,6 +259,15 @@ done
 
 make -C "$SRC" ARCH=arm64 LLVM="$LLVM_VAL" $RUST_ARGS olddefconfig
 
+# 官方对齐项：必须在 olddefconfig 之后强制打开。
+# 这些符号依赖 RUSTC_* 等 syncconfig 期才确定的探测变量，在 defconfig 加载
+# 那一轮会被判为依赖不满足而丢弃；olddefconfig 补上探测值后不会自动恢复。
+PARITY_CFG="F2FS_VIP_FILE F2FS_INLINE_EXTENT SCSI_DISCARD SCSI_FASTDISCARD RUST_INLINE_HELPERS"
+for k in $PARITY_CFG; do
+    enable_cfg "$k" "$SRC/.config"
+done
+enable_cfg_m ANDROID_BINDER_IPC_RUST "$SRC/.config"
+
 if [ "${DIAG_NO_PANIC:-0}" = "1" ]; then
     disable_cfg PANIC_ON_OOPS "$SRC/.config"
 fi
@@ -262,9 +284,10 @@ if [ -e "$SRC/include/config/auto.conf" ]; then
     sed -i "s|^CONFIG_LOCALVERSION_AUTO=.*|CONFIG_LOCALVERSION_AUTO=y|" \
         "$SRC/include/config/auto.conf"
     drop_kleaf_file_dep "$SRC/include/config/auto.conf"
-    for k in KSU KSU_SUSFS MODULE_SCMVERSION RUST ASHMEM; do
+    for k in KSU KSU_SUSFS MODULE_SCMVERSION RUST ASHMEM $PARITY_CFG; do
         enable_cfg "$k" "$SRC/include/config/auto.conf"
     done
+    enable_cfg_m ANDROID_BINDER_IPC_RUST "$SRC/include/config/auto.conf"
     if [ "${DIAG_NO_PANIC:-0}" = "1" ]; then
         disable_cfg PANIC_ON_OOPS "$SRC/include/config/auto.conf"
     fi

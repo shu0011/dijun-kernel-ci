@@ -18,6 +18,10 @@ set -euo pipefail
 SRC="$(cd "${SRC:-kernel}" && pwd)"
 KSU_BRANCH="${KSU_BRANCH:-main}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+# 对齐官方原厂的 f2fs / scsi / quota / pkvm 补丁。必须在 finasu 分流之前执行，
+# 这样 sukisu 与 finasu 两个 variant 都能拿到。
+bash "$HERE/ci/apply_official_features.sh" "$SRC" "$HERE"
 # 内核侧 KSU 实现：
 #   sukisu   默认，SukiSU-Nova（管理器 com.sukisu.nova）
 #   official tiann/KernelSU 原版（管理器 me.weishu.kernelsu）
