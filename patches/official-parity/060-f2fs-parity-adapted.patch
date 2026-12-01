@@ -3735,7 +3735,7 @@ index 000000000..00cabc99d
 +
 +#endif /* _F2FS_XIAOMI_H */
 diff --git a/include/trace/events/f2fs.h b/include/trace/events/f2fs.h
-index 6da42db60..525d1274d 100644
+index 6da42db60..aa0793826 100644
 --- a/include/trace/events/f2fs.h
 +++ b/include/trace/events/f2fs.h
 @@ -2623,6 +2623,85 @@ TRACE_EVENT(f2fs_fault_report,
@@ -3760,7 +3760,7 @@ index 6da42db60..525d1274d 100644
 +		__entry->pgofs = pgofs;
 +	),
 +
-+	TP_printk("dev = (%d,%d), ino = %llu, pgofs = %u",
++	TP_printk("dev = (%d,%d), ino = %lu, pgofs = %u",
 +		show_dev_ino(__entry),
 +		__entry->pgofs)
 +);
@@ -3788,7 +3788,7 @@ index 6da42db60..525d1274d 100644
 +		__entry->len = len;
 +	),
 +
-+	TP_printk("dev = (%d,%d), ino = %llu, pgofs = %u, blkaddr = %u, len = %u",
++	TP_printk("dev = (%d,%d), ino = %lu, pgofs = %u, blkaddr = %u, len = %u",
 +		show_dev_ino(__entry),
 +		__entry->pgofs,
 +		__entry->blk,
@@ -3815,7 +3815,7 @@ index 6da42db60..525d1274d 100644
 +		__entry->blk = blkaddr;
 +	),
 +
-+	TP_printk("dev = (%d,%d), ino = %llu, pgofs = %u, blkaddr = %u",
++	TP_printk("dev = (%d,%d), ino = %lu, pgofs = %u, blkaddr = %u",
 +		show_dev_ino(__entry),
 +		__entry->pgofs,
 +		__entry->blk)
