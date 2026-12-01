@@ -6,17 +6,24 @@ sukisu 与 finasu 两个 variant 共用。
 
 ## 补丁
 
-| 文件 | 内容 | 来源 |
-|---|---|---|
-| `060-f2fs-parity-adapted.patch` | `F2FS_VIP_FILE`、`XIAOMI_ENHANCED_IOSTAT`、`F2FS_FS_HYBRID_UFS`、`BLOCK_HYBRID_UFS`、`F2FS_INLINE_EXTENT` | 见下 |
-| `075-scsi-fastdiscard-adapted.patch` | `SCSI_DISCARD`、`SCSI_FASTDISCARD` | `NuoFang6/dash-kernel` `dash/patches/075-scsi-fastdiscard` |
+| 文件 | 内容 |
+|---|---|
+| `060-f2fs-parity-adapted.patch` | `F2FS_VIP_FILE`、`F2FS_INLINE_EXTENT`（含 tracepoints） |
+| `075-scsi-fastdiscard-adapted.patch` | `SCSI_DISCARD`、`SCSI_FASTDISCARD` |
 
-`060` 由两部分合成：
+## 为什么只留这两组
 
-- f2fs 小米特性（VIP 文件 / 增强 IO 统计 / Hybrid UFS）来自
-  `NuoFang6/dash-kernel` 的 `dash/patches/060-f2fs-xiaomi`（GKI 6.6 用户整理）。
-- inline extent 来自 linux-f2fs-devel 的 RFC PATCH v2 系列（作者 Xiaomi
-  Yongpeng Yang，message-id `20260529085629.2664539-1-...`）。
+初版曾一并移植 `BLOCK_HYBRID_UFS` / `F2FS_FS_HYBRID_UFS` /
+`XIAOMI_ENHANCED_IOSTAT`（同源补丁自带），但实测原厂 config 里**根本没有这三项**，
+且它们给结构体带来 ABI 偏移：
+
+- `F2FS_FS_HYBRID_UFS` 让 `struct f2fs_sb_info` 从 4880 涨到 5088 字节
+- mount option 的 `int hybrid` 让 `struct f2fs_mount_info` 从 376 涨到 384、
+  `f2fs_fs_context` 从 392 涨到 400
+
+这三处都会在 BTF 比对里报 mismatch，等于把内核 ABI 改得和原厂不一致。
+因此本轮把它们连同 `int hybrid` 字段、`Opt_hybrid` 选项一起移除，
+只保留原厂确实启用的 `F2FS_VIP_FILE` 与 `F2FS_INLINE_EXTENT`。
 
 ## 版本决策（重要）
 
@@ -28,17 +35,28 @@ blocks、需要格式转换」的特征。v3/v4 改成了只覆盖 indirect bloc
 
 ## 6.18 适配点
 
-- `super.c` 挂载选项已改为 `fs_parameter_spec` 新机制（原补丁基于 `match_table_t`）：
-  `hybrid` 改为 `fsparam_u32` + `F2FS_CTX_INFO(ctx).hybrid`。
-- `sd_config_discard()` 签名变为 `(sdkp, struct queue_limits *lim, mode)`，
+- `super.c` 挂载选项是 `fs_parameter_spec` 新机制；本补丁不再新增 option。
+- `sd_config_discard()` 签名是 `(sdkp, struct queue_limits *lim, mode)`，
   `blk_queue_max_discard_segments()` 已删除，改为直接写 `lim->max_discard_segments`。
-- `DEFAULT_IO_TIMEOUT`（原补丁想从 20ms 改 6ms）在 6.18 已不存在，**跳过**。
+- `DEFAULT_IO_TIMEOUT` 在 6.18 已不存在，原补丁的 20ms→6ms 调整**跳过**。
 - `__set_data_blkaddr()` 在 6.18 多了 `trace_android_vh_f2fs_dnode_set_blkaddr`，
   inline extent 分支插入在该 trace 之后。
-- `F2FS_SPEC_hybrid` 未引入：hybrid 只作为记录值，代码里无消费点，不需要重复校验位。
+- tracepoint 的 `TP_printk` 用 `%lu`：6.18 的 `show_dev_ino` 把 ino 转成
+  `unsigned long`，沿用旧版 `%llu` 会触发 `-Werror,-Wformat`。
+
+## 已知的 BTF 残差（非本补丁引入）
+
+BTF 报告仍有 6 类 mismatch 与 4 类 missing，均属原厂定制内核与 AOSP GKI 的源码差异，
+已确认上游（torvalds/linux、aosp-mirror/kernel_common）不存在对应实现，无法通过配置修复：
+
+- `pkvm_module_ops.__kabi_reserved1`、`pkvm_hyp_vm.refcount`（KABI 保留字段）
+- `trace_buffer`（tracing 结构版本）
+- `fsverity_info.root_hash`（union 布局）
+- `mt_device`、`wacom_hdev_data`（触摸驱动版本；设备实测触摸正常）
+- missing：`xiaomi_feature_info`、`f2fs_iostat_update` tracepoint（小米私有）、
+  `compat_if_dqblk`
 
 ## 安全说明
 
-`f2fs_hw_support_hybrid()` 在 AOSP GKI 下恒返回 `false`（无配对 UFS LUN / hybrid
-块层接口），注释明确说明「报告无能力，保持普通分配器，不误路由写」。因此
-`F2FS_FS_HYBRID_UFS` 打开只是让 Kconfig 与官方一致，实际分配路径不变。
+本补丁不再包含 hybrid 分配器；`F2FS_VIP_FILE` 的表挂在 `struct f2fs_nm_info`，
+与原厂一致（`f2fs_nm_info` 的 BTF 已从「缺 vip 字段」变为完全匹配）。

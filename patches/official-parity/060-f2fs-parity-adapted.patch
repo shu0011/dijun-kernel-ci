@@ -1,44 +1,11 @@
-diff --git a/block/Kconfig b/block/Kconfig
-index 150279634..3b3525e4a 100644
---- a/block/Kconfig
-+++ b/block/Kconfig
-@@ -26,6 +26,15 @@ menuconfig BLOCK
- 
- if BLOCK
- 
-+config BLOCK_HYBRID_UFS
-+	bool "Hybrid UFS block layer support"
-+	default y
-+	help
-+	  Provide the block-layer capability hook used by the Xiaomi F2FS
-+	  hybrid allocator.  The AOSP implementation has no paired-LUN
-+	  device mapping and reports devices as not capable; enabling this
-+	  keeps the stock configuration ABI without changing write routing.
-+
- config BLOCK_LEGACY_AUTOLOAD
- 	bool "Legacy autoloading support"
- 	default y
 diff --git a/fs/f2fs/Kconfig b/fs/f2fs/Kconfig
-index 5916a02fb..7f8457d9d 100644
+index 5916a02fb..ff35fa017 100644
 --- a/fs/f2fs/Kconfig
 +++ b/fs/f2fs/Kconfig
-@@ -144,9 +144,62 @@ config F2FS_IOSTAT
+@@ -144,9 +144,38 @@ config F2FS_IOSTAT
  	  IO statistics tracepoint events. You have to turn on "iostat_enable"
  	  sysfs node to enable this feature.
  
-+config XIAOMI_ENHANCED_IOSTAT
-+	bool "Xiaomi enhanced F2FS I/O latency statistics"
-+	depends on F2FS_FS && F2FS_IOSTAT
-+	default y
-+	help
-+	  Vendor enhanced IO latency statistics, matching the stock dash sysfs
-+	  group (en_iostat_enable / iostat_window_period_s /
-+	  iostat_latency_threshold_ms / iostat_window_latency /
-+	  iostat_daily_latency).  Latency is sampled per bio through the
-+	  android_vh_f2fs_iostat_submit hook and aggregated per backing device
-+	  into per-CPU size and latency buckets; the standard iostat accounting
-+	  keeps its stock jiffies semantics.
-+
 +config F2FS_VIP_FILE
 +	bool "Xiaomi F2FS VIP inode tracking"
 +	depends on F2FS_FS
@@ -49,17 +16,6 @@ index 5916a02fb..7f8457d9d 100644
 +	  struct f2fs_nm_info, is allocated at mount for a data partition over
 +	  ~30GiB, and is gated per mount by the vip_file_enable sysfs node
 +	  (off by default).
-+
-+config F2FS_FS_HYBRID_UFS
-+	bool "Xiaomi F2FS hybrid UFS allocation"
-+	depends on F2FS_FS
-+	select BLOCK_HYBRID_UFS
-+	default y
-+	help
-+	  Provide the stock hybrid UFS configuration and sysfs ABI.  The AOSP
-+	  block layer has no paired-LUN hybrid allocator, so this implementation
-+	  reports the device as not capable and safely falls back to the normal
-+	  single-device allocator.
 +
  config F2FS_UNFAIR_RWSEM
  	bool "F2FS unfair rw_semaphore"
@@ -372,7 +328,7 @@ index 48f4f98af..5ce365e79 100644
  			/* in order to handle error case */
  			folio_get(folio);
 diff --git a/fs/f2fs/f2fs.h b/fs/f2fs/f2fs.h
-index 5ee8f0c13..cd847b152 100644
+index 5ee8f0c13..0756cd01a 100644
 --- a/fs/f2fs/f2fs.h
 +++ b/fs/f2fs/f2fs.h
 @@ -27,6 +27,8 @@
@@ -384,15 +340,7 @@ index 5ee8f0c13..cd847b152 100644
  #include <linux/fsverity.h>
  
  struct pagevec;
-@@ -246,6 +248,7 @@ struct f2fs_mount_info {
- 	int bggc_mode;			/* bggc mode: off, on or sync */
- 	int memory_mode;		/* memory mode */
- 	int errors;			/* errors parameter */
-+	int hybrid;			/* hybrid UFS allocation mode */
- 	int discard_unit;		/*
- 					 * discard command's offset/size should
- 					 * be aligned to this unit: block,
-@@ -942,6 +945,7 @@ enum {
+@@ -942,6 +944,7 @@ enum {
  	FI_ATOMIC_REPLACE,	/* indicate atomic replace */
  	FI_OPENED_FILE,		/* indicate file has been opened */
  	FI_DONATE_FINISHED,	/* indicate page donation of file has been finished */
@@ -400,7 +348,7 @@ index 5ee8f0c13..cd847b152 100644
  	FI_MAX,			/* max flag, never be used */
  };
  
-@@ -1072,6 +1076,31 @@ enum nat_state {
+@@ -1072,6 +1075,31 @@ enum nat_state {
  	MAX_NAT_STATE,
  };
  
@@ -432,7 +380,7 @@ index 5ee8f0c13..cd847b152 100644
  struct f2fs_nm_info {
  	block_t nat_blkaddr;		/* base disk address of NAT */
  	nid_t max_nid;			/* maximum possible node ids */
-@@ -1112,6 +1141,10 @@ struct f2fs_nm_info {
+@@ -1112,6 +1140,10 @@ struct f2fs_nm_info {
  	char *nat_bitmap_mir;		/* NAT bitmap mirror */
  #endif
  	int bitmap_size;		/* bitmap size */
@@ -443,7 +391,7 @@ index 5ee8f0c13..cd847b152 100644
  };
  
  /*
-@@ -1140,6 +1173,8 @@ static inline void set_new_dnode(struct dnode_of_data *dn, struct inode *inode,
+@@ -1140,6 +1172,8 @@ static inline void set_new_dnode(struct dnode_of_data *dn, struct inode *inode,
  	dn->inode_folio = ifolio;
  	dn->node_folio = nfolio;
  	dn->nid = nid;
@@ -452,7 +400,7 @@ index 5ee8f0c13..cd847b152 100644
  }
  
  /*
-@@ -1772,6 +1807,10 @@ struct f2fs_sb_info {
+@@ -1772,6 +1806,10 @@ struct f2fs_sb_info {
  	struct f2fs_nm_info *nm_info;		/* node manager */
  	struct inode *node_inode;		/* cache node blocks */
  
@@ -463,7 +411,7 @@ index 5ee8f0c13..cd847b152 100644
  	/* for segment-related operations */
  	struct f2fs_sm_info *sm_info;		/* segment manager */
  
-@@ -2058,6 +2097,9 @@ struct f2fs_sb_info {
+@@ -2058,6 +2096,9 @@ struct f2fs_sb_info {
  	spinlock_t iostat_lat_lock;
  	struct iostat_lat_info *iostat_io_lat;
  #endif
@@ -473,7 +421,7 @@ index 5ee8f0c13..cd847b152 100644
  #ifdef CONFIG_DEBUG_LOCK_ALLOC
  	struct lock_class_key cp_global_sem_key;
  #endif
-@@ -3117,12 +3159,15 @@ static inline void f2fs_put_page(struct page *page, bool unlock)
+@@ -3117,12 +3158,15 @@ static inline void f2fs_put_page(struct page *page, bool unlock)
  	f2fs_folio_put(page_folio(page), unlock);
  }
  
@@ -490,7 +438,7 @@ index 5ee8f0c13..cd847b152 100644
  	dn->node_folio = NULL;
  	dn->inode_folio = NULL;
  }
-@@ -3251,9 +3296,20 @@ static inline __le32 *get_dnode_addr(struct inode *inode,
+@@ -3251,9 +3295,20 @@ static inline __le32 *get_dnode_addr(struct inode *inode,
  			get_dnode_base(inode, node_folio);
  }
  
@@ -511,7 +459,7 @@ index 5ee8f0c13..cd847b152 100644
  	return le32_to_cpu(*(get_dnode_addr(inode, node_folio) + offset));
  }
  
-@@ -3334,6 +3390,7 @@ static inline void f2fs_change_bit(unsigned int nr, char *addr)
+@@ -3334,6 +3389,7 @@ static inline void f2fs_change_bit(unsigned int nr, char *addr)
  #define F2FS_NOCOMP_FL			0x00000400 /* Don't compress */
  #define F2FS_INDEX_FL			0x00001000 /* hash-indexed directory */
  #define F2FS_DIRSYNC_FL			0x00010000 /* dirsync behaviour (directories only) */
@@ -3033,7 +2981,7 @@ index a26071f2b..dd123db70 100644
  	f2fs_folio_wait_writeback(dn.node_folio, NODE, true, true);
  
 diff --git a/fs/f2fs/super.c b/fs/f2fs/super.c
-index 4aa843214..66f720f05 100644
+index 4aa843214..137be2578 100644
 --- a/fs/f2fs/super.c
 +++ b/fs/f2fs/super.c
 @@ -37,6 +37,7 @@
@@ -3044,33 +2992,7 @@ index 4aa843214..66f720f05 100644
  
  #define CREATE_TRACE_POINTS
  #include <trace/events/f2fs.h>
-@@ -238,6 +239,7 @@ enum {
- 	Opt_jqfmt,
- 	Opt_checkpoint,
- 	Opt_lookup_mode,
-+	Opt_hybrid,
- 	Opt_err,
- };
- 
-@@ -369,6 +371,7 @@ static const struct fs_parameter_spec f2fs_param_specs[] = {
- 	fsparam_flag("age_extent_cache", Opt_age_extent_cache),
- 	fsparam_enum("errors", Opt_errors, f2fs_param_errors),
- 	fsparam_enum("lookup_mode", Opt_lookup_mode, f2fs_param_lookup_mode),
-+	fsparam_u32("hybrid", Opt_hybrid),
- 	{}
- };
- 
-@@ -1229,6 +1232,9 @@ static int f2fs_parse_param(struct fs_context *fc, struct fs_parameter *param)
- 	case Opt_age_extent_cache:
- 		ctx_set_opt(ctx, F2FS_MOUNT_AGE_EXTENT_CACHE);
- 		break;
-+	case Opt_hybrid:
-+		F2FS_CTX_INFO(ctx).hybrid = result.uint_32;
-+		break;
- 	case Opt_errors:
- 		F2FS_CTX_INFO(ctx).errors = result.uint_32;
- 		ctx->spec_mask |= F2FS_SPEC_errors;
-@@ -2103,6 +2109,7 @@ static void f2fs_put_super(struct super_block *sb)
+@@ -2103,6 +2104,7 @@ static void f2fs_put_super(struct super_block *sb)
  	fscrypt_free_dummy_policy(&F2FS_OPTION(sbi).dummy_enc_policy);
  	destroy_percpu_info(sbi);
  	f2fs_destroy_iostat(sbi);
@@ -3078,7 +3000,7 @@ index 4aa843214..66f720f05 100644
  	for (i = 0; i < NR_PAGE_TYPE; i++)
  		kfree(sbi->write_io[i]);
  #if IS_ENABLED(CONFIG_UNICODE)
-@@ -5007,6 +5014,12 @@ static int f2fs_fill_super(struct super_block *sb, struct fs_context *fc)
+@@ -5007,6 +5009,12 @@ static int f2fs_fill_super(struct super_block *sb, struct fs_context *fc)
  
  	sbi->sb = sb;
  
@@ -3091,7 +3013,7 @@ index 4aa843214..66f720f05 100644
  	/* initialize locks within allocated memory */
  	init_f2fs_rwsem_trace(&sbi->gc_lock, sbi, LOCK_NAME_GC_LOCK);
  	mutex_init(&sbi->writepages);
-@@ -5128,6 +5141,8 @@ static int f2fs_fill_super(struct super_block *sb, struct fs_context *fc)
+@@ -5128,6 +5136,8 @@ static int f2fs_fill_super(struct super_block *sb, struct fs_context *fc)
  	if (err)
  		goto free_bio_info;
  
@@ -3100,7 +3022,7 @@ index 4aa843214..66f720f05 100644
  	err = init_percpu_info(sbi);
  	if (err)
  		goto free_iostat;
-@@ -5472,6 +5487,7 @@ static int f2fs_fill_super(struct super_block *sb, struct fs_context *fc)
+@@ -5472,6 +5482,7 @@ static int f2fs_fill_super(struct super_block *sb, struct fs_context *fc)
  	destroy_percpu_info(sbi);
  free_iostat:
  	f2fs_destroy_iostat(sbi);
@@ -3108,7 +3030,7 @@ index 4aa843214..66f720f05 100644
  free_bio_info:
  	for (i = 0; i < NR_PAGE_TYPE; i++)
  		kfree(sbi->write_io[i]);
-@@ -5492,6 +5508,9 @@ static int f2fs_fill_super(struct super_block *sb, struct fs_context *fc)
+@@ -5492,6 +5503,9 @@ static int f2fs_fill_super(struct super_block *sb, struct fs_context *fc)
  free_sbi:
  #ifdef CONFIG_DEBUG_LOCK_ALLOC
  	lockdep_unregister_key(&sbi->cp_global_sem_key);
@@ -3118,7 +3040,7 @@ index 4aa843214..66f720f05 100644
  #endif
  	kfree(sbi);
  	sb->s_fs_info = NULL;
-@@ -5576,6 +5595,9 @@ static void kill_f2fs_super(struct super_block *sb)
+@@ -5576,6 +5590,9 @@ static void kill_f2fs_super(struct super_block *sb)
  		destroy_device_list(sbi);
  #ifdef CONFIG_DEBUG_LOCK_ALLOC
  		lockdep_unregister_key(&sbi->cp_global_sem_key);

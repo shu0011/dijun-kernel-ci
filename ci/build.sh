@@ -262,7 +262,7 @@ make -C "$SRC" ARCH=arm64 LLVM="$LLVM_VAL" $RUST_ARGS olddefconfig
 # 官方对齐项：必须在 olddefconfig 之后强制打开。
 # 这些符号依赖 RUSTC_* 等 syncconfig 期才确定的探测变量，在 defconfig 加载
 # 那一轮会被判为依赖不满足而丢弃；olddefconfig 补上探测值后不会自动恢复。
-PARITY_CFG="F2FS_VIP_FILE XIAOMI_ENHANCED_IOSTAT F2FS_FS_HYBRID_UFS BLOCK_HYBRID_UFS F2FS_INLINE_EXTENT SCSI_DISCARD SCSI_FASTDISCARD RUST_INLINE_HELPERS"
+PARITY_CFG="F2FS_VIP_FILE F2FS_INLINE_EXTENT SCSI_DISCARD SCSI_FASTDISCARD RUST_INLINE_HELPERS"
 for k in $PARITY_CFG; do
     enable_cfg "$k" "$SRC/.config"
 done
