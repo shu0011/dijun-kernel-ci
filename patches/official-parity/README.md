@@ -54,13 +54,16 @@ blocks、需要格式转换」的特征。v3/v4 改成了只覆盖 indirect bloc
 
 仍存在、且**已确认无法通过改本仓库消除**的残差：
 
-- `pkvm_module_ops.__kabi_reserved1`、`pkvm_hyp_vm.refcount`
-  —— 已用官方 BTF 逐字段比对：两者 sizeof 完全一致（752B / 4912B）。
-  `pkvm_module_ops` 那 8 字节被 `ANDROID_KABI_USE(1, host_stage2_set_owned)` 认领，
-  属 AOSP 正常演进；`pkvm_hyp_vm` 多出 `pvmfw_relinquished`，官方旧版没有。
-  ABI 等价，只是字段名/padding 不同，属比对工具按名比较的误报。
-- `fsverity_info.root_hash`：AOSP 6.18 已重构为 rhash_head + union，官方仍是旧布局。
-- `mt_device`、`wacom_hdev_data`：触摸驱动版本差异，需厂商驱动源码。
+- `fsverity_info.root_hash`：双方同为 272B、6 成员、偏移全同，`rhash_head` 也一致；
+  差异仅在于 AOSP 6.18 把 `root_hash` 包进 union（释放时复用该内存放 RCU 回调）。
+  ABI 等价，属比对工具按字段声明比较的误报。
+- `mt_device`、`wacom_hdev_data`：触摸驱动版本差异，需厂商驱动源码（设备实测触摸正常）。
+
+`pkvm` 两项已对齐官方布局（`077-pkvm-parity.patch`）：
+
+- `pkvm_module_ops`：撤销 `ANDROID_KABI_USE(1, host_stage2_set_owned)` 认领，
+  恢复为 `ANDROID_KABI_RESERVE(1)`；该函数本就没有调用点，删除不影响功能。
+- `pkvm_hyp_vm`：移除 `pvmfw_relinquished` 字段及其两处使用，使 `refcount` 回到官方偏移。
 
 ## 安全说明
 
