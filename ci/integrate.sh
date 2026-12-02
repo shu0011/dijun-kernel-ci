@@ -779,6 +779,10 @@ variants = [
 ]
 
 filter_block = (
+    "\t/* Plan A: app data 目录的 dirent 按名字过滤（FUSE 的 d_ino/i_ino 不可用） */\n"
+    "\tif (buf->vold_dir && susfs_should_hide_vold_name(name, namlen))\n"
+    "\t\treturn true;\n"
+    "\n"
     "\tif (buf->sb) {\n"
     "\t\tstruct inode *sus_inode = ilookup(buf->sb, ino);\n"
     "\n"
@@ -799,10 +803,10 @@ for cb, fn, sysmark in variants:
               % (cb, fn))
         continue
 
-    # 回调结构体加 sb 字段（幂等）
+    # 回调结构体加 sb/vold_dir 字段（幂等）
     j = s.find("{", st) + 1
     if "struct super_block *sb;" not in s[j:j + 80]:
-        s = s[:j] + "\n\tstruct super_block *sb;" + s[j:]
+        s = s[:j] + "\n\tstruct super_block *sb;\n\tbool vold_dir;" + s[j:]
 
     # syscall 里填 sb
     k = s.find(sysmark)
@@ -812,8 +816,9 @@ for cb, fn, sysmark in variants:
         it = s.find("error = iterate_dir(fd_file(f), &buf.ctx);", k)
         if it < 0:
             print("    fs/readdir.c: %s 的 iterate_dir 没找到" % fn)
-        elif "buf.sb = fd_file(f)->f_inode->i_sb;" not in s[k:it]:
-            s = s[:it] + "buf.sb = fd_file(f)->f_inode->i_sb;\n\t" + s[it:]
+        elif "buf.vold_dir = susfs_is_vold_root_dir" not in s[k:it]:
+            s = s[:it] + ("buf.sb = fd_file(f)->f_inode->i_sb;\n\t"
+                          "buf.vold_dir = susfs_is_vold_root_dir(fd_file(f)->f_path.dentry);\n\t") + s[it:]
 
     # filler 里按 inode 过滤：插在 container_of 声明之后，保证 buf 已声明
     f = s.find("static bool %s(" % fn)
@@ -826,7 +831,7 @@ for cb, fn, sysmark in variants:
         print("    fs/readdir.c: %s 的 buf 声明没匹配上" % fn)
         continue
     a = s.find("\n", a + len(anc)) + 1
-    if "ilookup(buf->sb, ino)" in s[a:a + 400]:
+    if "ilookup(buf->sb, ino)" in s[a:a + 600]:
         print("    fs/readdir.c: %s 已注入过" % fn)
         continue
     s = s[:a] + filter_block + s[a:]
