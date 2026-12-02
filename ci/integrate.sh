@@ -19,7 +19,7 @@ SRC="$(cd "${SRC:-kernel}" && pwd)"
 KSU_BRANCH="${KSU_BRANCH:-main}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-# 对齐官方原厂的 f2fs / scsi 功能补丁。必须在 finasu 分流之前执行，
+# 对齐官方原厂的 f2fs / scsi / quota / pkvm 补丁。必须在 finasu 分流之前执行，
 # 这样 sukisu 与 finasu 两个 variant 都能拿到。
 bash "$HERE/ci/apply_official_features.sh" "$SRC" "$HERE"
 
@@ -32,6 +32,41 @@ fi
 
 echo "==> A 按官方指南集成 KernelSU（分支 $KSU_BRANCH）"
 cd "$SRC"
+# setup.sh 只在 KernelSU 不存在时才 clone，而且源只有一个（偶发连不上就整步失败）。
+# 这里先自己带重试 clone 好，setup.sh 会直接复用（跳过 clone，只做 checkout/链接）。
+clone_ksu_repo() {
+    local url="$1"
+    local attempt=1
+    while [ "$attempt" -le 3 ]; do
+        rm -rf "$SRC/KernelSU"
+        if git clone --depth=1 "$url" "$SRC/KernelSU"; then
+            # setup.sh 接下来会 git checkout "$KSU_BRANCH"；depth=1 的默认分支
+            # 不带旧 tag，这里按 tag / 分支各补一次（都不匹配就交给 setup.sh 的兜底）
+            git -C "$SRC/KernelSU" fetch --depth=1 origin \
+                "+refs/tags/$KSU_BRANCH:refs/tags/$KSU_BRANCH" 2>/dev/null || \
+            git -C "$SRC/KernelSU" fetch --depth=1 origin \
+                "+refs/heads/$KSU_BRANCH:refs/remotes/origin/$KSU_BRANCH" 2>/dev/null || true
+            return 0
+        fi
+        echo "!! clone $url 失败（第 $attempt/3 次）"
+        attempt=$((attempt + 1))
+        sleep 5
+    done
+    return 1
+}
+
+KSU_CLONED=0
+for ksu_url in \
+    "https://github.com/SukiSU-Nova/SukiSU-Nova" \
+    "https://git.zako.shirkneko.top:20004/shirkneko/SukiSU"; do
+    if clone_ksu_repo "$ksu_url"; then
+        echo "    KernelSU 已从 $ksu_url 克隆"
+        KSU_CLONED=1
+        break
+    fi
+done
+[ "$KSU_CLONED" = "1" ] || { echo "!! KernelSU 克隆失败：2 个源 x 3 次全部失败"; exit 1; }
+
 curl -LSs "https://raw.githubusercontent.com/SukiSU-Nova/SukiSU-Nova/main/kernel/setup.sh" \
     | bash -s "$KSU_BRANCH"
 
@@ -213,35 +248,33 @@ sed -i "s|^KSU_VERSION_FULL := .*|KSU_VERSION_FULL := v${KSU_TAG}-${KSU_SHA}@shu
     "$SRC/drivers/kernelsu/Kbuild"
 grep -n 'KSU_VERSION_FULL :=' "$SRC/drivers/kernelsu/Kbuild"
 
-echo "==> G-fix 让版本号走上游自动计算（补齐浅克隆历史，不写死）"
-# 上游 Kbuild 在构建时自动算版本码，公式随上游版本演进：
-#   LOCAL_COUNT := GitHub API 的 commit 页数（GITHUB_COMMITS）或 git rev-list --count main
-#   KSU_VERSION := VERSION_BASE + LOCAL_COUNT - VERSION_OFFSET
-# 早期 SukiSU-Ultra：40000 + COUNT - 2815（COUNT=4000 → 41185）
-# 2026-11-15 改名 Nova 后：30000 + COUNT - 4001（当前 API 实测 COUNT=4001 → 30000）
-# 之前写死 41185 违背了上游"自动计算"的设计，且上游改名后已经过时 —— 撤销。
-#
-# CI 上偶发显示 40000/30000（=VERSION_BASE 回退值）有两个原因，这里都修掉：
-#   1) setup.sh 用 --depth=1 浅克隆，git rev-list --count main 只数到 1；
-#   2) B 步骤把 drivers/kernelsu 的 symlink 换成实目录后 .git 丢了，
-#      Kbuild 里 $(KSU_SRC)/../.git 判断落空 → 走 MDIR → 更拿不到历史。
-# 修法：在 B 之后、编译之前把 KernelSU 的完整历史 fetch 下来，并在 drivers/
-# 下补一个 .git 指针，让 Kbuild 的 wildcard/../.git 判断与 git rev-list 都命中。
-# 这样版本号完全由上游公式自动算出，不钉死、不依赖网络 API 是否限流。
-KSU_REPO="$SRC/KernelSU"
-if [ -d "$KSU_REPO/.git" ] || [ -f "$KSU_REPO/.git" ]; then
-    # 浅克隆补完整历史（已完整时 fetch --unshallow 会报错，忽略即可）
-    git -C "$KSU_REPO" fetch --unshallow --tags -q 2>/dev/null || true
-    N=$(git -C "$KSU_REPO" rev-list --count main 2>/dev/null || echo 0)
-    echo "    KSU main commit count = $N"
-    # B 步骤 cp -aL 后 drivers/kernelsu 是实目录，Kbuild 要 $(KSU_SRC)/../.git
-    if [ ! -e "$SRC/drivers/.git" ] && [ -e "$KSU_REPO/.git" ]; then
-        ln -s "$KSU_REPO/.git" "$SRC/drivers/.git"
-        echo "    drivers/.git -> $KSU_REPO/.git"
-    fi
+echo "==> G-ver 版本码 = 30000 + 提交数 + 996（上游现行口径，不写死）"
+# 上游 Kbuild 的公式：KSU_VERSION = VERSION_BASE(30000) + LOCAL_COUNT + VERSION_OFFSET(996)。
+# 关键是 LOCAL_COUNT 取哪份历史：上游自己用的是 gitea 镜像的 commits 总数；
+# GitHub 是重写过的导出，同一个 ref 数量不同（v3.0.0 = 4001 vs 4004，main = 4008 vs 4097），
+# 拿 GitHub 数会差几十，版本码就对不上管理器。所以这里直接查 gitea 的 X-Total-Count。
+# 实测：v3.0.0 → 4004 → 35000（官方 Release 35000-6）
+#       main   → 4097 → 35093（当天 manager-ci 35093）
+# 换 tag / 换分支时数字自动跟着变，不是常量。
+KSU_COUNT=$(curl -sk --max-time 25 --retry 3 -D - -o /dev/null \
+    "https://git.zako.shirkneko.top:20004/api/v1/repos/shirkneko/SukiSU/commits?sha=${KSU_BRANCH}&limit=1" \
+    2>/dev/null | tr -d '\r' | sed -n 's/^[Xx]-[Tt]otal-[Cc]ount:[[:space:]]*\([0-9]*\).*/\1/p' | head -1)
+if [ -z "${KSU_COUNT:-}" ]; then
+    # 兜底：补全历史后数本地提交（GitHub 历史与 gitea 不一致，可能偏小）
+    git -C "$SRC/KernelSU" fetch --unshallow --tags -q 2>/dev/null || true
+    KSU_COUNT=$(git -C "$SRC/KernelSU" rev-list --count HEAD 2>/dev/null || echo 0)
+    echo "    !! gitea 接口未取到提交数，退回本地 git = ${KSU_COUNT}（可能与管理器不一致）"
 fi
-# 原样保留上游 Kbuild 的 KSU_VERSION 计算逻辑，不做任何 sed 覆盖
-grep -nE 'VERSION_BASE|VERSION_OFFSET|KSU_VERSION[[:space:]]*:=' "$SRC/drivers/kernelsu/Kbuild" | head -8
+[ "${KSU_COUNT:-0}" -gt 3000 ] || { echo "!! 提交数异常（${KSU_COUNT:-0}），拒绝用错误版本码构建"; exit 1; }
+KSU_VER=$((30000 + KSU_COUNT + 996))
+echo "    KSU 版本码 = 30000 + ${KSU_COUNT} + 996 = ${KSU_VER}（ref=${KSU_BRANCH}）"
+sed -i "s|^KSU_VERSION     := .*|KSU_VERSION     := ${KSU_VER}|" "$SRC/drivers/kernelsu/Kbuild"
+grep -n '^KSU_VERSION' "$SRC/drivers/kernelsu/Kbuild"
+# B 步骤 cp -aL 之后 drivers/kernelsu 是实目录，Kbuild 里 $(KSU_SRC)/../.git 的判断要这个指针
+if [ ! -e "$SRC/drivers/.git" ] && [ -e "$SRC/KernelSU/.git" ]; then
+    ln -s "$SRC/KernelSU/.git" "$SRC/drivers/.git"
+    echo "    drivers/.git -> $SRC/KernelSU/.git"
+fi
 
 echo "==> G2 让 KSU 的 selinux_hide 不再运行期改 write_op[]"
 # ksu_selinux_hide_enable() 会往 selinuxfs 的 write_op[] 里塞函数指针，
@@ -737,7 +770,7 @@ m = pat.search(s)
 if not m:
     print("    fs/stat.c: vfs_getattr 没匹配上，跳过")
 else:
-    s = s[:m.end()] + "\tif (susfs_is_inode_sus_path(d_inode(path->dentry)))\n\t\treturn -ENOENT;\n\n" + s[m.end():]
+    s = s[:m.end()] + "\tif (susfs_is_hidden_dentry(path->dentry))\n\t\treturn -ENOENT;\n\n" + s[m.end():]
     open(p, "w").write(s)
     print("    fs/stat.c: vfs_getattr 已注入")
 
@@ -752,8 +785,7 @@ else:
         "\t\t{\n"
         "\t\t\tstruct dentry *sus_dentry = nd->path.dentry;\n"
         "\n"
-        "\t\t\tif (sus_dentry->d_inode &&\n"
-        "\t\t\t    susfs_is_inode_sus_path(sus_dentry->d_inode))\n"
+        "\t\t\tif (susfs_is_hidden_dentry(sus_dentry))\n"
         "\t\t\t\treturn -ENOENT;\n"
         "\t\t}\n"
         "\n"
@@ -808,7 +840,7 @@ for cb, fn, sysmark in variants:
     if "struct super_block *sb;" not in s[j:j + 80]:
         s = s[:j] + "\n\tstruct super_block *sb;\n\tbool vold_dir;" + s[j:]
 
-    # syscall 里填 sb
+    # syscall 里填 sb + 判断被遍历的是否 Android/data|media
     k = s.find(sysmark)
     if k < 0:
         print("    fs/readdir.c: %s 没找到，%s 跳过填充" % (sysmark, fn))
@@ -1385,11 +1417,10 @@ count = 0
 # 1) lookup_fast RCU 分支：__d_lookup_rcu 之后，命中则 dentry=NULL（RCU 不 dput）
 anchor1 = "\t\tdentry = __d_lookup_rcu(parent, &nd->last, &nd->next_seq);\n"
 block1 = (
-    "\t\tif (dentry && !IS_ERR(dentry) && dentry->d_inode &&\n"
-    "\t\t    susfs_is_inode_sus_path(dentry->d_inode))\n"
+    "\t\tif (dentry && !IS_ERR(dentry) && susfs_is_hidden_dentry(dentry))\n"
     "\t\t\tdentry = NULL;  /* RCU: __d_lookup_rcu 未取 dentry 计数，不 dput */\n"
 )
-if anchor1 in s and "susfs_is_inode_sus_path(dentry->d_inode))\n\t\t\tdentry = NULL;  /* RCU" not in s:
+if anchor1 in s and "susfs_is_hidden_dentry(dentry))\n\t\t\tdentry = NULL;  /* RCU" not in s:
     s = s.replace(anchor1, anchor1 + block1, 1)
     count += 1
     print("    namei.c: lookup_fast RCU 已注入")
@@ -1399,8 +1430,7 @@ else:
 # 2) lookup_fast 非 RCU 分支：__d_lookup 之后，命中则 dput + return NULL
 anchor2 = "\t\tdentry = __d_lookup(parent, &nd->last);\n"
 block2 = (
-    "\t\tif (dentry && !IS_ERR(dentry) && dentry->d_inode &&\n"
-    "\t\t    susfs_is_inode_sus_path(dentry->d_inode)) {\n"
+    "\t\tif (dentry && !IS_ERR(dentry) && susfs_is_hidden_dentry(dentry)) {\n"
     "\t\t\tdput(dentry);\n"
     "\t\t\tdentry = NULL;\n"
     "\t\t}\n"
@@ -1425,8 +1455,7 @@ else:
     j = s.rfind("\treturn dentry;\n", i, k)
     if j > i:
         block3 = (
-            "\tif (dentry && !IS_ERR(dentry) && dentry->d_inode &&\n"
-            "\t    susfs_is_inode_sus_path(dentry->d_inode)) {\n"
+            "\tif (dentry && !IS_ERR(dentry) && susfs_is_hidden_dentry(dentry)) {\n"
             "\t\tif (d_in_lookup(dentry))\n"
             "\t\t\td_lookup_done(dentry);\n"
             "\t\tdput(dentry);\n"
@@ -1453,8 +1482,7 @@ else:
     anc = "\tstruct dentry *dentry = d_lookup(dir, name);\n"
     j = s.find(anc, i, k)
     block35 = (
-        "\tif (dentry && !IS_ERR(dentry) && dentry->d_inode &&\n"
-        "\t    susfs_is_inode_sus_path(dentry->d_inode)) {\n"
+        "\tif (dentry && !IS_ERR(dentry) && susfs_is_hidden_dentry(dentry)) {\n"
         "\t\tdput(dentry);\n"
         "\t\treturn NULL;\n"
         "\t}\n"
@@ -1475,8 +1503,7 @@ else:
     assert k > i, "namei.c: 找不到 lookup_one_qstr_excl 的结束边界"
     j = s.rfind("\treturn dentry;\n", i, k)
     block36 = (
-        "\tif (d_is_positive(dentry) && dentry->d_inode &&\n"
-        "\t    susfs_is_inode_sus_path(dentry->d_inode)) {\n"
+        "\tif (d_is_positive(dentry) && susfs_is_hidden_dentry(dentry)) {\n"
         "\t\tdput(dentry);\n"
         "\t\treturn ERR_PTR(-ENOENT);\n"
         "\t}\n"
@@ -1491,8 +1518,7 @@ else:
 # 4) lookup_open：d_lookup(dir, &nd->last) 之后，命中则 dput + ENOENT
 anchor4 = "\tdentry = d_lookup(dir, &nd->last);\n"
 block4 = (
-    "\tif (dentry && !IS_ERR(dentry) && dentry->d_inode &&\n"
-    "\t    susfs_is_inode_sus_path(dentry->d_inode)) {\n"
+    "\tif (dentry && !IS_ERR(dentry) && susfs_is_hidden_dentry(dentry)) {\n"
     "\t\tdput(dentry);\n"
     "\t\treturn ERR_PTR(-ENOENT);\n"
     "\t}\n"
@@ -1511,10 +1537,10 @@ print("    namei.c: 本次新注入 %d 处" % count)
 markers = {
     "lookup_fast RCU":     "dentry = NULL;  /* RCU: __d_lookup_rcu",
     "lookup_fast 非RCU":   "\t\t\tdput(dentry);\n\t\t\tdentry = NULL;\n\t\t}\n",
-    "__lookup_slow":       "susfs_is_inode_sus_path(dentry->d_inode)) {\n\t\tif (d_in_lookup(dentry))",
+    "__lookup_slow":       "susfs_is_hidden_dentry(dentry)) {\n\t\tif (d_in_lookup(dentry))",
     "lookup_open":         "\t\tdput(dentry);\n\t\treturn ERR_PTR(-ENOENT);\n\t}\n",
     "lookup_dcache":       "\t\tdput(dentry);\n\t\treturn NULL;\n\t}\n",
-    "lookup_one_qstr_excl": "d_is_positive(dentry) && dentry->d_inode &&",
+    "lookup_one_qstr_excl": "d_is_positive(dentry) && susfs_is_hidden_dentry(dentry)",
 }
 missing = [name for name, mk in markers.items() if mk not in s]
 if missing:
@@ -1686,9 +1712,6 @@ print("    kallsyms.c: 符号隐藏 18 前缀注入完成（编译期 #ifdef）"
 PYEOF
 
 fi
-
-# built-in nomount（ci 分支实验：两个变体都编入，CONFIG_NOMOUNT=y）
-bash "$HERE/ci/integrate_nomount.sh" "$SRC"
 
 echo "==> H 集成完成"
 echo "    KSU 分支配置文件: $(ls "$SRC/drivers/kernelsu"/Kbuild "$SRC/drivers/kernelsu"/Makefile 2>/dev/null | tr '\n' ' ')"
