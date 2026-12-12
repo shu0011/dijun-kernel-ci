@@ -280,6 +280,18 @@ KSU_VER=$((30000 + KSU_COUNT + 996))
 echo "    KSU 版本码 = 30000 + ${KSU_COUNT} + 996 = ${KSU_VER}（ref=${KSU_BRANCH}）"
 sed -i "s|^KSU_VERSION     := .*|KSU_VERSION     := ${KSU_VER}|" "$SRC/drivers/kernelsu/Kbuild"
 grep -n '^KSU_VERSION' "$SRC/drivers/kernelsu/Kbuild"
+
+# 主仓库 Kbuild 解析时会 curl gitea API 取版本号（KSU_RELEASE_VER /
+# RELEASE_COMMITS），上游 CURL_BIN 没有任何超时 —— runner 到自建 gitea 的
+# 连接偶发挂起时整个编译会无限卡死（#221 停在 AR built-in.a 之后 30+ 分钟）。
+# 这里给 CURL_BIN 加超时：取不到时 LOCAL_COUNT 回退本地 git count（同一个数），
+# 版本码不受影响。另外 Kbuild 解析时若 .git/shallow 残留还会再跑一次
+# fetch --unshallow（同样无超时），G-ver 上面已经 unshallow 过，直接 neutralize。
+sed -i 's|^CURL_BIN := .*|CURL_BIN := /usr/bin/env PATH="$$PATH":/usr/bin:/usr/local/bin curl --connect-timeout 10 --max-time 30|' \
+    "$SRC/drivers/kernelsu/Kbuild"
+sed -i 's|&& $(GIT_BIN) fetch --unshallow 2>/dev/null)|\&\& true)|' \
+    "$SRC/drivers/kernelsu/Kbuild"
+grep -nE '^CURL_BIN|fetch --unshallow' "$SRC/drivers/kernelsu/Kbuild" | head -3
 # B 步骤 cp -aL 之后 drivers/kernelsu 是实目录，Kbuild 里 $(KSU_SRC)/../.git 的判断要这个指针
 if [ ! -e "$SRC/drivers/.git" ] && [ -e "$SRC/KernelSU/.git" ]; then
     ln -s "$SRC/KernelSU/.git" "$SRC/drivers/.git"
