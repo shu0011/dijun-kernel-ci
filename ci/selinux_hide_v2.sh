@@ -18,6 +18,11 @@
 #   - security/selinux/selinuxfs.c  sel_write_validatetrans 的 req
 #   - security/selinux/hooks.c      handle_selinux_setprocattr 的 value
 #     （exec/fscreate/keycreate/sockcreate/current 全部属性）
+#   - security/selinux/hooks.c      selinux_inode_setxattr 的 value
+#     （DUCK 的 NETLINK socket relabel oracle：给 sockfs NETLINK inode
+#      setxattr security.selinux 探 KSU type 是否存在；v2 首版漏了这条，
+#      build 228 报告里 "Netlink socket context recognition: recognized"
+#      就是它。对齐上游 my_inode_setxattr 的"KSU type 对 app 不存在"语义）
 # 另外：
 #   - /status 的 fake 页改成按需初始化，不再看 static key 或 running
 #   - SUSFS 的 handle_* 去掉 running 闸门，app-uid 一律走受控解析
@@ -231,8 +236,45 @@ new = old + """#ifdef CONFIG_KSU_SUSFS
 """
 s = s.replace(old, new, 1)
 
+# DUCK 报告 "Netlink socket context recognition: Privileged context recognized"
+# 走的是给 sockfs NETLINK inode setxattr("security.selinux", <ctx>)：
+#   avc: denied { relabelto } for comm="detector_zygote" name="NETLINK" dev="sockfs"
+# 这里 live policy 解析 value：KSU type 存在 -> 走到 RELABELTO 得 EACCES(13)；
+# 不存在的 type -> EINVAL(22)。DUCK 拿这个 13/22 差异判定 live policy 被改过。
+# 上游 main 的 my_inode_setxattr() 用 backup policy（原厂策略）解析 value，
+# KSU type 不在原厂策略里 -> EINVAL，因此能过；玄戒 EL2 装不上 LSM hook / 也
+# 不能等 manager 阶段的 backup_sepolicy（检测软件跑在它之前）。照 v2 语义在
+# 原生 security_context_to_sid 之前就地毒化 value 的 type 字段，让 KSU type
+# 按未知类型失败，错误码/审计全是原生行为，与 magisk 等不存在 type 一致。
+# value 是 const void *：这里只来自 setxattr 系统调用的 memdup_user 内核缓冲
+# （可写），且只在 app-uid 命中注入 type 时写首个 type 字节，风险可控。
+old = ("\trc = avc_has_perm(sid, isec->sid, isec->sclass,\n"
+       "\t\t\t  FILE__RELABELFROM, &ad);\n"
+       "\tif (rc)\n"
+       "\t\treturn rc;\n"
+       "\n"
+       "\trc = security_context_to_sid(value, size, &newsid,\n"
+       "\t\t\t\t     GFP_KERNEL);\n")
+assert s.count(old) == 1, "hooks.c: selinux_inode_setxattr context_to_sid 锚点 %d" % s.count(old)
+new = """\trc = avc_has_perm(sid, isec->sid, isec->sclass,
+\t\t\t  FILE__RELABELFROM, &ad);
+\tif (rc)
+\t\treturn rc;
+
+#ifdef CONFIG_KSU_SUSFS
+\t/* v2: DUCK 的 NETLINK socket relabel oracle —— 毒化 sockfs setxattr 的
+\t   context，让 KSU type 按未知类型 EINVAL，与 magisk 等不存在 type 一致。
+\t   value 来自 setxattr 的 memdup_user 内核缓冲，可写。 */
+\tif (ksu_hide_app_uid())
+\t\tksu_hide_poison_buf((char *)value, size);
+#endif
+\trc = security_context_to_sid(value, size, &newsid,
+\t\t\t\t     GFP_KERNEL);
+"""
+s = s.replace(old, new, 1)
+
 open(p, "w").write(s)
-print("    hooks.c: setprocattr / lsm_setattr 毒化入口已接入")
+print("    hooks.c: setprocattr / lsm_setattr / inode_setxattr 毒化入口已接入")
 PYEOF
 
 echo "==> [selinux-hide-v2] 校验接入点"
