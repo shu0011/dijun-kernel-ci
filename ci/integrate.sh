@@ -765,6 +765,60 @@ open(hk, "w").write(t)
 print("    hooks.c: handle_selinux_setprocattr 全属性备份策略校验")
 PYEOF
 
+echo "==> G8 名称黑名单兜底（ksu/lsposed/susfs/zygisk 上下文）"
+# 即使 backup_sepolicy 里意外包含了注入类型，app-uid 的 /context、/access、
+# setprocattr 也不应该识别它们。只看第一个 NUL 之前的内容，编译期完成。
+SH="$SRC/drivers/kernelsu/feature/selinux_hide.c"
+python3 - "$SH" <<'PYEOF'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+if "ksu_hidden_context(" not in s:
+    helper = r"""
+/* ---- G8: 注入类型名称黑名单（编译期兜底）------------------------------
+ * 即使 backup_sepolicy 里意外包含了注入类型，app-uid 的 /context、/access、
+ * setprocattr 也不应识别它们。只看第一个 NUL 之前的内容。
+ * -------------------------------------------------------------------- */
+static bool ksu_hidden_context(const char *s, u32 len)
+{
+    u32 i, n = 0;
+
+    if (!s)
+        return false;
+    while (n < len && s[n])
+        n++;
+
+    for (i = 0; i + 1 < n; i++) {
+        const char *q = s + i;
+        u32 r = n - i;
+
+        if (s[i] != ':')
+            continue;
+        if ((r >= 4 && !strncmp(q, ":ksu", 4)) ||
+            (r >= 8 && !strncmp(q, ":lsposed", 8)) ||
+            (r >= 6 && !strncmp(q, ":susfs", 6)) ||
+            (r >= 7 && !strncmp(q, ":zygisk", 7)))
+            return true;
+    }
+    return false;
+}
+"""
+    anchor = "int ksu_backup_context_to_sid(const char *scontext, u32 scontext_len)"
+    assert anchor in s, "G8: backup_context_to_sid 锚点"
+    s = s.replace(anchor, helper + "\n" + anchor, 1)
+
+    for fn in ("int ksu_backup_context_to_sid(const char *scontext, u32 scontext_len)",
+               "int ksu_backup_context_check(const char *scontext, u32 scontext_len)"):
+        idx = s.find(fn)
+        assert idx >= 0, "G8: 找不到 " + fn
+        brace = s.find("{", idx)
+        assert brace > idx, "G8: brace"
+        ins = "\n    if (ksu_hidden_context(scontext, scontext_len))\n        return -EINVAL;\n"
+        s = s[:brace + 1] + ins + s[brace + 1:]
+    open(p, "w").write(s)
+    print("    selinux_hide.c: G8 名称黑名单已接入 context/access/setprocattr")
+PYEOF
+
 if ! [ "${SUSFS_UPSTREAM:-0}" = "1" ]; then
 echo "==> I 阶段1：SUSFS spoof_uname（built-in，proc 接口，零运行期改写）"
 cp "$HERE/patches/susfs_uname.c" "$SRC/fs/susfs_uname.c"
