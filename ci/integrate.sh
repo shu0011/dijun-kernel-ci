@@ -678,6 +678,81 @@ if [ "${SUSFS_UPSTREAM:-0}" = "1" ]; then
     bash "$HERE/ci/susfs_upstream.sh" "$SRC" "$HERE"
 fi
 
+echo "==> G7 sockcreate 上下文校验（隐藏 KSU/LSPosed 注入类型）"
+# 检测软件把 ksu / ksu_file / lsposed_file 写进 /proc/self/attr/sockcreate，
+# 原版 selinux_setprocattr 用实时策略校验会接受这些注入类型，socket 创建成功
+# 即可确认 live policy 被改（Socket 上下文有效性侧信道）。G5 只拦了
+# name=="current"，sockcreate 仍然落到原版。这里对 app-uid 的 sockcreate
+# 先用 backup_sepolicy 校验：原厂策略里没有的类型直接返回原生同款错误。
+SH="$SRC/drivers/kernelsu/feature/selinux_hide.c"
+HK="$SRC/security/selinux/hooks.c"
+python3 - "$SH" "$HK" <<'PYEOF'
+import re, sys
+sh, hk = sys.argv[1], sys.argv[2]
+
+s = open(sh).read()
+if "int ksu_backup_context_check(" not in s:
+    s = s.rstrip() + r"""
+
+/* ---- sockcreate 备份策略校验（CONFIG_KSU_SUSFS=y, G7）----------------------
+ * 检测软件把 ksu/ksu_file/lsposed_file 写进 /proc/self/attr/sockcreate，
+ * 原版 selinux_setprocattr 用实时策略校验会接受这些注入类型，socket 创建
+ * 成功即暴露 root 框架。这里用备份（原厂）策略校验：备份里没有的类型返回
+ * 原生同款错误；原厂合法上下文仍然放行。
+ * ------------------------------------------------------------------------ */
+int ksu_backup_context_check(const char *scontext, u32 scontext_len)
+{
+    u32 sid;
+
+    if (!scontext || !scontext_len)
+        return 0;
+    if (!scontext[0] || scontext[0] == '\n')
+        return 0;
+    if (scontext[scontext_len - 1] == '\n')
+        scontext_len--;
+    if (!scontext_len)
+        return 0;
+    if (!backup_sepolicy)
+        return 0;
+
+    return security_context_to_sid_with_policy(backup_sepolicy, scontext, scontext_len,
+                                               &sid, SECSID_NULL, GFP_KERNEL, NULL, NULL);
+}
+"""
+    open(sh, "w").write(s)
+    print("    selinux_hide.c: 导出 ksu_backup_context_check")
+
+t = open(hk).read()
+if "ksu_backup_context_check(value, size)" not in t:
+    anchor = "static int handle_selinux_setprocattr(const char *name, void *value, size_t size)"
+    assert t.count(anchor) == 1, "handle_selinux_setprocattr 定义没匹配上"
+    if "extern int ksu_backup_context_check(" not in t:
+        t = t.replace(anchor,
+                      "extern int ksu_backup_context_check(const char *scontext, u32 scontext_len);\n\n" + anchor, 1)
+
+    new_body = """static int handle_selinux_setprocattr(const char *name, void *value, size_t size)
+{
+    if (likely(current_uid().val >= 10000 && ksu_selinux_hide_running)) {
+        int rc;
+
+        if (!strcmp(name, "current"))
+            return ksu_backup_setprocattr(name, value, size);
+        if (!strcmp(name, "sockcreate")) {
+            rc = ksu_backup_context_check(value, size);
+            if (rc)
+                return rc;
+        }
+    }
+    return selinux_setprocattr(name, value, size);
+}
+"""
+    pat = re.compile(r"static int handle_selinux_setprocattr\(const char \*name, void \*value, size_t size\)\n\{.*?\n\}\n", re.S)
+    assert len(pat.findall(t)) == 1, "handle_selinux_setprocattr 匹配数量异常"
+    t = pat.sub(new_body, t, count=1)
+open(hk, "w").write(t)
+print("    hooks.c: handle_selinux_setprocattr 增加 sockcreate 备份策略校验")
+PYEOF
+
 if ! [ "${SUSFS_UPSTREAM:-0}" = "1" ]; then
 echo "==> I 阶段1：SUSFS spoof_uname（built-in，proc 接口，零运行期改写）"
 cp "$HERE/patches/susfs_uname.c" "$SRC/fs/susfs_uname.c"
