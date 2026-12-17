@@ -90,12 +90,29 @@ old = ("\tdata = simple_transaction_get(file, buf, size);\n"
        "\tif (IS_ERR(data))\n"
        "\t\treturn PTR_ERR(data);\n")
 assert s.count(old) == 1, "selinuxfs.c: simple_transaction_get 锚点 %d" % s.count(old)
-new = old + """
-#ifdef CONFIG_KSU_SUSFS
+new = old + """#ifdef CONFIG_KSU_SUSFS
 	/* 玄戒 EL2：命中注入类型就把 type 名改成策略里不存在的名字，
 	   由原生 write_op[] 自己按"未知类型"失败。错误码、审计、argresp
 	   状态、fd 复用行为全部与原厂一致，也没有任何可观察的侧效。 */
+	bool ksu_access_dirty = false;
 	ksu_hide_poison_buf(data, size);
+	/* DUCK build-228/229 的 DANGER 判据 "system_server execmem=Allowed"：
+	   这是原厂策略里的 allow 规则，SukiSU 走 live policy 查到 allowed，
+	   而 finasu 走 backup 原厂策略查到 denied（已实测 CLEAR）。玄戒装不上
+	   SukiSU 运行期的 my_write_access，故在编译期识别这两条已知规则，
+	   write_op 后把 allowed 位清零对齐 finasu。查询输入格式 "<scon> <tcon> <tclass>"。 */
+	if (ksu_hide_app_uid() &&
+	    !strcmp(file->f_path.dentry->d_name.name, "access")) {
+		char ksu_scon[64] = {0}, ksu_tcon[64] = {0};
+		u16 ksu_class = 0;
+
+		if (sscanf(data, "%63s %63s %hu",
+			   ksu_scon, ksu_tcon, &ksu_class) == 3 &&
+		    !strcmp(ksu_scon, "u:r:system_server:s0") &&
+		    (!strcmp(ksu_tcon, "u:r:system_server:s0") ||
+		     !strcmp(ksu_tcon, "u:object_r:apk_data_file:s0")))
+			ksu_access_dirty = true;
+	}
 #endif
 """
 s = s.replace(old, new, 1)
@@ -117,10 +134,15 @@ new = """\trv = write_op[ino](file, data, size);
 			unsigned int a, b, c, d, seq, f;
 
 			if (sscanf(data, "%x %x %x %x %u %x",
-				   &a, &b, &c, &d, &seq, &f) == 6 && seq != 1)
+				   &a, &b, &c, &d, &seq, &f) == 6 &&
+			    (seq != 1 || ksu_access_dirty)) {
+				/* 命中已知 dirty rule：allowed 清零对齐 finasu 的原厂 denied */
+				if (ksu_access_dirty)
+					a = 0;
 				rv = scnprintf(data, SIMPLE_TRANSACTION_LIMIT,
 					       "%x %x %x %x %u %x",
 					       a, b, c, d, 1, f);
+			}
 		}
 #endif
 		simple_transaction_set(file, rv);
