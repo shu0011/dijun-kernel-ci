@@ -760,9 +760,9 @@ if "ksu_backup_context_check(value, size)" not in t:
 """
     pat = re.compile(r"static int handle_selinux_setprocattr\(const char \*name, void \*value, size_t size\)\n\{.*?\n\}\n", re.S)
     assert len(pat.findall(t)) == 1, "handle_selinux_setprocattr 匹配数量异常"
-    t = pat.sub(new_body, t, count=1)
+    t = pat.sub(lambda m: new_body, t, count=1)
 open(hk, "w").write(t)
-print("    hooks.c: handle_selinux_setprocattr 增加 sockcreate 备份策略校验")
+print("    hooks.c: handle_selinux_setprocattr 全属性备份策略校验")
 PYEOF
 
 if ! [ "${SUSFS_UPSTREAM:-0}" = "1" ]; then

@@ -144,9 +144,9 @@ if "ksu_backup_context_check(value, size)" not in t:
     return selinux_setprocattr(name, value, size);
 }
 """ % call
-    t = pat.sub(new_body, t, count=1)
+    t = pat.sub(lambda m: new_body, t, count=1)
 open(hk, "w").write(t)
-print("    hooks.c: handle_selinux_setprocattr 增加 sockcreate 校验 (%s)" % call)
+print("    hooks.c: handle_selinux_setprocattr 全属性备份策略校验 (%s)" % call)
 PYEOF
 
 echo "==> [finasu] mount_view_filter 改走 SUSFS 号段挂载隐藏"
