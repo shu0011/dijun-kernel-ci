@@ -64,6 +64,84 @@ echo "==> [finasu] 跳过 bridge（FinaSU selinux.c 已提供 SID 与 ksu_domain
 echo "==> [finasu] 应用 SUSFS v2.4.0 内核侧移植"
 KSU_VARIANT=finasu bash "$HERE/ci/susfs_upstream.sh" "$SRC" "$HERE"
 
+echo "==> [finasu] G7 sockcreate 上下文校验（隐藏 KSU/LSPosed 注入类型）"
+# 检测软件把 ksu / ksu_file / lsposed_file 写进 /proc/self/attr/sockcreate，
+# 原版 selinux_setprocattr 用实时策略校验会接受这些注入类型，socket 创建成功
+# 即可确认 live policy 被改（Socket 上下文有效性侧信道）。这里对 app-uid 的
+# sockcreate 先用 backup_sepolicy 校验：原厂策略里没有的类型直接返回原生同款错误。
+SH="$SRC/drivers/kernelsu/feature/selinux_hide.c"
+HK="$SRC/security/selinux/hooks.c"
+python3 - "$SH" "$HK" <<'PYEOF'
+import re, sys
+sh, hk = sys.argv[1], sys.argv[2]
+
+s = open(sh).read()
+if "int ksu_backup_context_check(" not in s:
+    s = s.rstrip() + r"""
+
+/* ---- sockcreate 备份策略校验（CONFIG_KSU_SUSFS=y, G7）----------------------
+ * 检测软件把 ksu/ksu_file/lsposed_file 写进 /proc/self/attr/sockcreate，
+ * 原版 selinux_setprocattr 用实时策略校验会接受这些注入类型，socket 创建
+ * 成功即暴露 root 框架。这里用备份（原厂）策略校验：备份里没有的类型返回
+ * 原生同款错误；原厂合法上下文仍然放行。
+ * ------------------------------------------------------------------------ */
+int ksu_backup_context_check(const char *scontext, u32 scontext_len)
+{
+    u32 sid;
+
+    if (!scontext || !scontext_len)
+        return 0;
+    if (!scontext[0] || scontext[0] == '\n')
+        return 0;
+    if (scontext[scontext_len - 1] == '\n')
+        scontext_len--;
+    if (!scontext_len)
+        return 0;
+    if (!backup_sepolicy)
+        return 0;
+
+    return security_context_to_sid_with_policy(backup_sepolicy, scontext, scontext_len,
+                                               &sid, SECSID_NULL, GFP_KERNEL, NULL, NULL);
+}
+"""
+    open(sh, "w").write(s)
+    print("    selinux_hide.c: 导出 ksu_backup_context_check")
+
+t = open(hk).read()
+if "ksu_backup_context_check(value, size)" not in t:
+    anchor = "static int handle_selinux_setprocattr(const char *name, void *value, size_t size)"
+    assert t.count(anchor) == 1, "handle_selinux_setprocattr 定义没匹配上"
+    if "extern int ksu_backup_context_check(" not in t:
+        t = t.replace(anchor,
+                      "extern int ksu_backup_context_check(const char *scontext, u32 scontext_len);\n\n" + anchor, 1)
+
+    pat = re.compile(r"static int handle_selinux_setprocattr\(const char \*name, void \*value, size_t size\)\n\{.*?\n\}\n", re.S)
+    ms = pat.findall(t)
+    assert len(ms) == 1, "handle_selinux_setprocattr 匹配数量异常"
+    m = re.search(r"return (\w+)\(name, value, size\);", ms[0])
+    assert m, "handle 里找不到 current 的转发函数"
+    call = m.group(1)
+    new_body = """static int handle_selinux_setprocattr(const char *name, void *value, size_t size)
+{
+    if (likely(current_uid().val >= 10000 && ksu_selinux_hide_running)) {
+        int rc;
+
+        if (!strcmp(name, "sockcreate")) {
+            rc = ksu_backup_context_check(value, size);
+            if (rc)
+                return rc;
+        }
+        if (!strcmp(name, "current"))
+            return %s(name, value, size);
+    }
+    return selinux_setprocattr(name, value, size);
+}
+""" % call
+    t = pat.sub(new_body, t, count=1)
+open(hk, "w").write(t)
+print("    hooks.c: handle_selinux_setprocattr 增加 sockcreate 校验 (%s)" % call)
+PYEOF
+
 echo "==> [finasu] mount_view_filter 改走 SUSFS 号段挂载隐藏"
 # 本机型 EL2 保护禁止 fixmap 改 rodata，FinaSU 的 ksu_patch_text 改
 # proc_mounts_operations.open 会返回 -EFAULT（dmesg 实测 -14），
