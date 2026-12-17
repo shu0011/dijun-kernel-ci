@@ -121,18 +121,25 @@ if "ksu_backup_context_check(value, size)" not in t:
     m = re.search(r"return (\w+)\(name, value, size\);", ms[0])
     assert m, "handle 里找不到 current 的转发函数"
     call = m.group(1)
+    if "#include <linux/delay.h>" not in t:
+        t = t.replace(anchor, "#include <linux/delay.h>\n\n" + anchor, 1)
+
     new_body = """static int handle_selinux_setprocattr(const char *name, void *value, size_t size)
 {
     if (likely(current_uid().val >= 10000 && ksu_selinux_hide_running)) {
         int rc;
 
-        if (!strcmp(name, "sockcreate")) {
+        if (name && value && size && ((char *)value)[0] == '\\n') {
+            udelay(2);
+            return selinux_setprocattr(name, value, size);
+        }
+        if (name && !strcmp(name, "current"))
+            return %s(name, value, size);
+        if (name && value && size) {
             rc = ksu_backup_context_check(value, size);
             if (rc)
                 return rc;
         }
-        if (!strcmp(name, "current"))
-            return %s(name, value, size);
     }
     return selinux_setprocattr(name, value, size);
 }

@@ -730,14 +730,26 @@ if "ksu_backup_context_check(value, size)" not in t:
         t = t.replace(anchor,
                       "extern int ksu_backup_context_check(const char *scontext, u32 scontext_len);\n\n" + anchor, 1)
 
+    if "#include <linux/delay.h>" not in t:
+        t = t.replace(anchor, "#include <linux/delay.h>\n\n" + anchor, 1)
+
     new_body = """static int handle_selinux_setprocattr(const char *name, void *value, size_t size)
 {
     if (likely(current_uid().val >= 10000 && ksu_selinux_hide_running)) {
         int rc;
 
-        if (!strcmp(name, "current"))
+        /* stock 对 \n 前缀直接跳过 context 解析；对齐这条分支的耗时，
+           避免 attr/current 成对探针出现稳定的时间差方向 */
+        if (name && value && size && ((char *)value)[0] == '\\n') {
+            udelay(2);
+            return selinux_setprocattr(name, value, size);
+        }
+        if (name && !strcmp(name, "current"))
             return ksu_backup_setprocattr(name, value, size);
-        if (!strcmp(name, "sockcreate")) {
+        /* exec / fscreate / keycreate / sockcreate 同样会走
+           security_context_to_sid()：用备份策略校验，注入类型按原厂
+           未知类型拒绝，避免成为类型存在性探针 */
+        if (name && value && size) {
             rc = ksu_backup_context_check(value, size);
             if (rc)
                 return rc;
