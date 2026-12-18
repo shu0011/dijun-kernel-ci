@@ -439,7 +439,6 @@ ssize_t ksu_selinux_hide_tx_result(struct file *file, char *data, ssize_t rv, bo
 ssize_t ksu_selinux_hide_validatetrans_result(const char __user *buf, size_t count, ssize_t ret);
 void ksu_selinux_hide_setprocattr_filter(void *value, size_t size);
 void ksu_selinux_hide_setxattr_filter(const char *name, const void *value, size_t size);
-int ksu_selinux_hide_checked_context_to_sid(const char *scontext, u32 scontext_len, u32 *sid, gfp_t gfp);
 
 struct ksu_hide_buf {
     struct rcu_head rcu;
@@ -962,23 +961,6 @@ void ksu_selinux_hide_setxattr_filter(const char *name, const void *value,
     ksu_hide_filter(str, size, KSU_HIDE_QUERY_LABEL, true);
 }
 
-/* security_context_to_sid 兜底（builtin sh_security_context_to_sid_core）：
- * 即使毒化没生效（例如内核内部调用者传入只读字符串），也先跑原生再按
- * hidden 强制 -EINVAL；不写 scontext。 */
-int ksu_selinux_hide_checked_context_to_sid(const char *scontext,
-                                            u32 scontext_len, u32 *sid,
-                                            gfp_t gfp)
-{
-    bool hidden = false;
-    int ret;
-
-    if (ksu_selinux_hide_app_gate() && scontext && scontext_len)
-        hidden = ksu_hide_filter(scontext, scontext_len,
-                                 KSU_HIDE_QUERY_LABEL, false);
-    ret = security_context_to_sid(scontext, scontext_len, sid, gfp);
-    return hidden ? -EINVAL : ret;
-}
-
 /* init 预置（builtin ksu_selinux_hide_init_thread 的前 3 条登记）。 */
 static int __init ksu_hide_seed_init(void)
 {
@@ -1131,15 +1113,16 @@ open(sf, "w").write(t)
 print("    selinuxfs.c: transaction/validatetrans 已接入 builtin 毒化")
 PYEOF
 
-echo "==> G6 编译期接地：hooks.c setprocattr/setxattr 毒化 + context_to_sid 兜底"
-# builtin 的 LSM 侧：
+echo "==> G6 编译期接地：hooks.c setprocattr/setselfattr/inode_setxattr 单次毒化"
+# builtin 的 LSM 侧入口：
 #   - security_setprocattr 包装：任何 attr 写值先毒化（不只 current）；
-#   - security_inode_setxattr 包装：security.selinux 先毒化，再走原生；
-#   - selinux_inode_setxattr / selinux_lsm_setattr 内对
-#     security_context_to_sid_core 的 callsite hook：hidden 就强制 -EINVAL（只读判断）。
-# 玄戒不能打 callsite 分支补丁，直接把这两个调用点换成导出 helper；
-# LSM 挂载点则把 D 补丁里的 handle_selinux_setprocattr 改成「毒化 + 原生」，
-# inode_setxattr 新增 handle + 换表项。
+#   - selinux_setselfattr：lsm_set_self_attr 系统调用不经过 setprocattr 钩子，
+#     同样在原生解析前毒化 ctx->ctx；
+#   - security_inode_setxattr 包装：security.selinux 先毒化，再走原生。
+# 注意：不再额外包装 selinux_lsm_setattr / selinux_inode_setxattr 里的
+# security_context_to_sid 调用点 —— 那会让正常解析分支（A）比换行前缀分支（B）
+# 多做一次完整名单扫描（实测 +~1us，DUCK/Maple 判为时序异常）。每个入口只毒化
+# 一次后交给原生解析，A/B 两侧扫描成本一致，错误路径与 stock 相同。
 HK="$SRC/security/selinux/hooks.c"
 python3 - "$HK" <<'PYEOF'
 import sys
@@ -1150,7 +1133,6 @@ anchor = "struct selinux_state selinux_state;\n"
 assert t.count(anchor) == 1, "hooks.c: selinux_state 定义没匹配上"
 ext = anchor + """extern void ksu_selinux_hide_setprocattr_filter(void *value, size_t size);
 extern void ksu_selinux_hide_setxattr_filter(const char *name, const void *value, size_t size);
-extern int ksu_selinux_hide_checked_context_to_sid(const char *scontext, u32 scontext_len, u32 *sid, gfp_t gfp);
 """
 t = t.replace(anchor, ext, 1)
 
@@ -1177,21 +1159,25 @@ for fn in ["static int susfs_selinux_setprocattr(const char *name, void *value, 
     assert t.count(fn) == 1, "hooks.c: 找不到 " + fn
     t = t.replace(fn, fn.replace("static int ", "static int __maybe_unused "), 1)
 
-old_lsm = """		error = security_context_to_sid(value, size,
-						&sid, GFP_KERNEL);"""
-new_lsm = """		error = ksu_selinux_hide_checked_context_to_sid(value, size,
-						&sid, GFP_KERNEL);"""
-assert t.count(old_lsm) == 1, "hooks.c: lsm_setattr context_to_sid 没匹配上"
-t = t.replace(old_lsm, new_lsm, 1)
+old_self = """static int selinux_setselfattr(unsigned int attr, struct lsm_ctx *ctx,
+			       u32 size, u32 flags)
+{
+	int rc;
 
-old_xattr = """	rc = security_context_to_sid(value, size, &newsid,
-				     GFP_KERNEL);
-	if (rc == -EINVAL) {"""
-new_xattr = """	rc = ksu_selinux_hide_checked_context_to_sid(value, size, &newsid,
-				     GFP_KERNEL);
-	if (rc == -EINVAL) {"""
-assert t.count(old_xattr) == 1, "hooks.c: inode_setxattr context_to_sid 没匹配上"
-t = t.replace(old_xattr, new_xattr, 1)
+	rc = selinux_lsm_setattr(attr, ctx->ctx, ctx->ctx_len);"""
+new_self = """static int selinux_setselfattr(unsigned int attr, struct lsm_ctx *ctx,
+			       u32 size, u32 flags)
+{
+	int rc;
+
+#ifdef CONFIG_KSU_SUSFS
+	/* builtin 语义：lsm_set_self_attr 系统调用不经过 setprocattr 钩子，
+	   在原生解析前做同一套一次毒化（ctx 是 memdup_user 的可写内核缓冲）。 */
+	ksu_selinux_hide_setprocattr_filter(ctx->ctx, ctx->ctx_len);
+#endif
+	rc = selinux_lsm_setattr(attr, ctx->ctx, ctx->ctx_len);"""
+assert t.count(old_self) == 1, "hooks.c: selinux_setselfattr 没匹配上"
+t = t.replace(old_self, new_self, 1)
 
 mount = "\tLSM_HOOK_INIT(inode_setxattr, selinux_inode_setxattr),"
 assert t.count(mount) == 1, "hooks.c: inode_setxattr 挂载点没匹配上"
@@ -1231,7 +1217,7 @@ assert t.count(hk_anchor) == 1, "hooks.c: selinux_hooks[] 定义没匹配上"
 t = t.replace(hk_anchor, handle + hk_anchor, 1)
 t = t.replace(mount, "\tLSM_HOOK_INIT(inode_setxattr, handle_selinux_inode_setxattr),", 1)
 open(hk, "w").write(t)
-print("    hooks.c: setprocattr/setxattr/context_to_sid 已接入 builtin 策略")
+print("    hooks.c: setprocattr/setselfattr/inode_setxattr 已接入 builtin 策略")
 PYEOF
 
 if [ "${SUSFS_UPSTREAM:-0}" = "1" ]; then
