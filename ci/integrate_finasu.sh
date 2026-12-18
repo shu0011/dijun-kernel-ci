@@ -64,12 +64,6 @@ echo "==> [finasu] 跳过 bridge（FinaSU selinux.c 已提供 SID 与 ksu_domain
 echo "==> [finasu] 应用 SUSFS v2.4.0 内核侧移植"
 KSU_VARIANT=finasu bash "$HERE/ci/susfs_upstream.sh" "$SRC" "$HERE"
 
-echo "==> [finasu] SELinux 隐藏 v2（编译期毒化，替换旧 G7 备份策略校验）"
-# 旧 G7 依赖 FinaSU 的 backup_sepolicy 且只拦 sockcreate，命中判定挂在
-# ksu_selinux_hide_running 上 —— 检测软件通常跑在这些标记之前。
-# v2 在 selinuxfs / hooks 的写入口就地毒化注入类型名（transaction 六节点 +
-# validatetrans + setprocattr 全属性），走原生解析、原生错误码，零运行期改写。
-KSU_VARIANT=finasu bash "$HERE/ci/selinux_hide_v2.sh" "$SRC" "$HERE"
 echo "==> [finasu] mount_view_filter 改走 SUSFS 号段挂载隐藏"
 # 本机型 EL2 保护禁止 fixmap 改 rodata，FinaSU 的 ksu_patch_text 改
 # proc_mounts_operations.open 会返回 -EFAULT（dmesg 实测 -14），
