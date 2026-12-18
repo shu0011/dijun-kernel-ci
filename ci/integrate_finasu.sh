@@ -56,6 +56,12 @@ PY
 echo "==> [finasu] 应用 SUSFS SELinux 补丁"
 patch -p1 -d "$SRC" --forward < "$HERE/patches/susfs-selinux.patch"
 
+echo "==> [finasu] 同步 builtin SELinux 隐藏策略（与 sukisu 同一脚本）"
+# G2~G6 与 sukisu 完全同源：动态隐藏名单 + 一次毒化 + 事务/validatetrans/
+# setprocattr/setselfattr/setxattr 覆盖 + fake status 固定状态值。避免 finasu
+# 只靠 FinaSU 自带 SUSFS 类型登记/旧 D 补丁而漏掉时序修复与新检测点。
+bash "$HERE/ci/selinux_hide_builtin.sh" "$SRC" "$HERE"
+
 echo "==> [finasu] 跳过 bridge（FinaSU selinux.c 已提供 SID 与 ksu_domain 判定）"
 # SukiSU 模式下 bridge 负责补 susfs_ksu_sid/susfs_priv_app_sid/
 # susfs_is_current_ksu_domain；FinaSU 的 selinux/selinux.c 已经原生提供，
