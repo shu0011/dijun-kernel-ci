@@ -56,9 +56,12 @@ clone_ksu_repo() {
 }
 
 KSU_CLONED=0
+# 主仓库优先：SukiSU 官方开发在 gitea（Forgejo）主仓库，GitHub SukiSU-Nova
+# 只是镜像且自 2026-11-17 起停更（UAPI 停在 6，主仓库已升 7）。管理器 CI
+# 构建的是主仓库 HEAD，内核必须同源才不会出现 UAPI 错位；GitHub 仅作兜底。
 for ksu_url in \
-    "https://github.com/SukiSU-Nova/SukiSU-Nova" \
-    "https://git.zako.shirkneko.top:20004/shirkneko/SukiSU"; do
+    "https://git.zako.shirkneko.top:20004/shirkneko/SukiSU" \
+    "https://github.com/SukiSU-Nova/SukiSU-Nova"; do
     if clone_ksu_repo "$ksu_url"; then
         echo "    KernelSU 已从 $ksu_url 克隆"
         KSU_CLONED=1
@@ -67,8 +70,15 @@ for ksu_url in \
 done
 [ "$KSU_CLONED" = "1" ] || { echo "!! KernelSU 克隆失败：2 个源 x 3 次全部失败"; exit 1; }
 
-curl -LSs "https://raw.githubusercontent.com/SukiSU-Nova/SukiSU-Nova/main/kernel/setup.sh" \
-    | bash -s "$KSU_BRANCH"
+SETUP_URLS=(
+    "https://git.zako.shirkneko.top:20004/shirkneko/SukiSU/raw/branch/main/kernel/setup.sh"
+    "https://raw.githubusercontent.com/SukiSU-Nova/SukiSU-Nova/main/kernel/setup.sh"
+)
+for u in "${SETUP_URLS[@]}"; do
+    if curl -LSsf "$u" -o /tmp/ksu_setup.sh 2>/dev/null; then break; fi
+done
+[ -s /tmp/ksu_setup.sh ] || { echo "!! setup.sh 两个源都取不到"; exit 1; }
+bash /tmp/ksu_setup.sh "$KSU_BRANCH"
 
 echo "==> B symlink 换成实目录"
 # setup.sh 用 ln -s 链过去。打 SUSFS 补丁会污染上游仓库，而且 kbuild 在
@@ -270,6 +280,18 @@ KSU_VER=$((30000 + KSU_COUNT + 996))
 echo "    KSU 版本码 = 30000 + ${KSU_COUNT} + 996 = ${KSU_VER}（ref=${KSU_BRANCH}）"
 sed -i "s|^KSU_VERSION     := .*|KSU_VERSION     := ${KSU_VER}|" "$SRC/drivers/kernelsu/Kbuild"
 grep -n '^KSU_VERSION' "$SRC/drivers/kernelsu/Kbuild"
+
+# 主仓库 Kbuild 解析时会 curl gitea API 取版本号（KSU_RELEASE_VER /
+# RELEASE_COMMITS），上游 CURL_BIN 没有任何超时 —— runner 到自建 gitea 的
+# 连接偶发挂起时整个编译会无限卡死（#221 停在 AR built-in.a 之后 30+ 分钟）。
+# 这里给 CURL_BIN 加超时：取不到时 LOCAL_COUNT 回退本地 git count（同一个数），
+# 版本码不受影响。另外 Kbuild 解析时若 .git/shallow 残留还会再跑一次
+# fetch --unshallow（同样无超时），G-ver 上面已经 unshallow 过，直接 neutralize。
+sed -i 's|^CURL_BIN := .*|CURL_BIN := /usr/bin/env PATH="$$PATH":/usr/bin:/usr/local/bin curl --connect-timeout 10 --max-time 30|' \
+    "$SRC/drivers/kernelsu/Kbuild"
+sed -i 's|&& $(GIT_BIN) fetch --unshallow 2>/dev/null)|\&\& true)|' \
+    "$SRC/drivers/kernelsu/Kbuild"
+grep -nE '^CURL_BIN|fetch --unshallow' "$SRC/drivers/kernelsu/Kbuild" | head -3
 # B 步骤 cp -aL 之后 drivers/kernelsu 是实目录，Kbuild 里 $(KSU_SRC)/../.git 的判断要这个指针
 if [ ! -e "$SRC/drivers/.git" ] && [ -e "$SRC/KernelSU/.git" ]; then
     ln -s "$SRC/KernelSU/.git" "$SRC/drivers/.git"
