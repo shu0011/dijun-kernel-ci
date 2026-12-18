@@ -106,12 +106,16 @@ root = sys.argv[1] + "/drivers/kernelsu"
 p = root + "/hook/syscall_hook_manager.c"
 s = open(p).read()
 if "ksu_syscall_hook_ready" not in s:
-    anchor = "void __init ksu_syscall_hook_manager_init(void)\n{"
-    assert s.count(anchor) == 1, "hook manager: init 锚点"
+    # 声明要放在第一个使用点之前：新版上游把 tracepoint 注册拆进了
+    # ksu_register_sys_enter()，位置在 ksu_syscall_hook_manager_init() 之前。
+    decl = "static void __init ksu_register_sys_enter(void)"
+    if s.count(decl) != 1:
+        decl = "void __init ksu_syscall_hook_manager_init(void)\n{"
+    assert s.count(decl) == 1, "hook manager: 声明插入锚点"
     s = s.replace(
-        anchor,
+        decl,
         "/* finasu: 供 supercall get_info 上报 hook 是否就绪 */\n"
-        "bool ksu_syscall_hook_ready = false;\n\n" + anchor,
+        "bool ksu_syscall_hook_ready = false;\n\n" + decl,
         1,
     )
     import re
