@@ -114,9 +114,11 @@ if "ksu_syscall_hook_ready" not in s:
         "bool ksu_syscall_hook_ready = false;\n\n" + anchor,
         1,
     )
-    ok = '        pr_info("hook_manager: sys_enter tracepoint registered\\n");'
-    assert s.count(ok) == 1, "hook manager: 注册成功日志锚点"
-    s = s.replace(ok, ok + "\n        ksu_syscall_hook_ready = true;", 1)
+    import re
+    m = re.search(r'(?m)^([ \t]*)pr_info\("hook_manager: sys_enter tracepoint registered\\n"\);$', s)
+    assert m, "hook manager: 注册成功日志锚点"
+    indent = m.group(1)
+    s = s[:m.end()] + "\n" + indent + "ksu_syscall_hook_ready = true;" + s[m.end():]
     open(p, "w").write(s)
     print("    hook manager: ready 标记已加")
 
