@@ -56,11 +56,12 @@ clone_ksu_repo() {
 }
 
 KSU_CLONED=0
-# 主仓库优先：SukiSU 官方开发在 gitea（Forgejo）主仓库，GitHub SukiSU-Nova
-# 只是镜像且自 2026-11-17 起停更（UAPI 停在 6，主仓库已升 7）。管理器 CI
-# 构建的是主仓库 HEAD，内核必须同源才不会出现 UAPI 错位；GitHub 仅作兜底。
+# 主仓库优先：SukiSU 官方开发在 Forgejo 主仓库，GitHub SukiSU-Nova 只是旧镜像
+#（自 2026-11-17 起停更，UAPI 停在 6，主仓库已升 7）。2026-12-18 起上游把
+# Forgejo 从 git.zako.shirkneko.top:20004 迁到 git.nya.shirkneko.top:20003（旧地址
+# 全站 404，会导致 CI 掉回旧 GitHub 镜像，版本码变 35004-6）。GitHub 仅作兜底。
 for ksu_url in \
-    "https://git.zako.shirkneko.top:20004/shirkneko/SukiSU" \
+    "https://git.nya.shirkneko.top:20003/shirkneko/SukiSU" \
     "https://github.com/SukiSU-Nova/SukiSU-Nova"; do
     if clone_ksu_repo "$ksu_url"; then
         echo "    KernelSU 已从 $ksu_url 克隆"
@@ -71,7 +72,8 @@ done
 [ "$KSU_CLONED" = "1" ] || { echo "!! KernelSU 克隆失败：2 个源 x 3 次全部失败"; exit 1; }
 
 SETUP_URLS=(
-    "https://git.zako.shirkneko.top:20004/shirkneko/SukiSU/raw/branch/main/kernel/setup.sh"
+    "https://git.nya.shirkneko.top:20003/shirkneko/SukiSU/raw/branch/main/kernel/setup.sh"
+    "https://codeberg.org/zako_nya/SukiSU/raw/branch/main/kernel/setup.sh"
     "https://raw.githubusercontent.com/SukiSU-Nova/SukiSU-Nova/main/kernel/setup.sh"
 )
 for u in "${SETUP_URLS[@]}"; do
@@ -264,11 +266,18 @@ echo "==> G-ver 版本码 = 30000 + 提交数 + 996（上游现行口径，不�
 # GitHub 是重写过的导出，同一个 ref 数量不同（v3.0.0 = 4001 vs 4004，main = 4008 vs 4097），
 # 拿 GitHub 数会差几十，版本码就对不上管理器。所以这里直接查 gitea 的 X-Total-Count。
 # 实测：v3.0.0 → 4004 → 35000（官方 Release 35000-6）
-#       main   → 4097 → 35093（当天 manager-ci 35093）
+#       2026-12-17 main → 4196 → 35192（当日 manager-ci 35192-7）
+#       2026-12-18 main → 4200 → 35196（当日 manager-ci 35196-7）
 # 换 tag / 换分支时数字自动跟着变，不是常量。
-KSU_COUNT=$(curl -sk --max-time 25 --retry 3 -D - -o /dev/null \
-    "https://git.zako.shirkneko.top:20004/api/v1/repos/shirkneko/SukiSU/commits?sha=${KSU_BRANCH}&limit=1" \
-    2>/dev/null | tr -d '\r' | sed -n 's/^[Xx]-[Tt]otal-[Cc]ount:[[:space:]]*\([0-9]*\).*/\1/p' | head -1)
+KSU_COUNT=""
+for api_base in \
+    "https://git.nya.shirkneko.top:20003/api/v1/repos/shirkneko/SukiSU" \
+    "https://git.zako.shirkneko.top:20004/api/v1/repos/shirkneko/SukiSU"; do
+    KSU_COUNT=$(curl -sk --max-time 25 --retry 2 -D - -o /dev/null \
+        "${api_base}/commits?sha=${KSU_BRANCH}&limit=1" \
+        2>/dev/null | tr -d '\r' | sed -n 's/^[Xx]-[Tt]otal-[Cc]ount:[[:space:]]*\([0-9]*\).*/\1/p' | head -1)
+    [ -n "${KSU_COUNT:-}" ] && break
+done
 if [ -z "${KSU_COUNT:-}" ]; then
     # 兜底：补全历史后数本地提交（GitHub 历史与 gitea 不一致，可能偏小）
     git -C "$SRC/KernelSU" fetch --unshallow --tags -q 2>/dev/null || true
