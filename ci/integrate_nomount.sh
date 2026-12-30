@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # 把 maxsteeel/nomount 的 kernel 源码以 built-in 方式集成进 GKI 内核。
 # 参考上游 kernel/setup.sh 的 Method 3，但用拷贝而非 symlink（kallsyms 隐藏更稳），
-# 并锁定到带 6.16+ 适配、协议 v23 的 tag（与 FinaSU 用户态兼容）。
+# 并锁定到 NoMount v2.4.1（协议 v24；对齐 FinaSU 2.2.3 的 "nomount: Update to v2.4.1"
+# 与 ksud multipage transfers；含 readdir/查找/UID 过滤等修复，与用户态 v2.4.1 配套）。
 #
 # 入参：$1 = 内核源码根目录（$SRC）。
 # 由 ci/integrate.sh 和 ci/integrate_finasu.sh 在收尾前调用，两个变体都编入 nomount。
@@ -10,7 +11,7 @@ set -euo pipefail
 SRC="${1:?用法: integrate_nomount.sh <kernel-src-root>}"
 SRC="$(cd "$SRC" && pwd)"
 
-NOMOUNT_TAG="${NOMOUNT_TAG:-v2.3.1}"
+NOMOUNT_TAG="${NOMOUNT_TAG:-v2.4.1}"
 NOMOUNT_REPO="${NOMOUNT_REPO:-https://github.com/maxsteeel/nomount}"
 WORK="${NOMOUNT_WORK:-/tmp/nomount-src-$$}"
 

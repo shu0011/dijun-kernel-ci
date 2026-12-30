@@ -56,9 +56,13 @@ clone_ksu_repo() {
 }
 
 KSU_CLONED=0
+# 主仓库优先：SukiSU 官方开发在 Forgejo 主仓库，GitHub SukiSU-Nova 只是旧镜像
+#（自 2026-11-17 起停更，UAPI 停在 6，主仓库已升 7）。2026-12-18 起上游把
+# Forgejo 从 git.zako.shirkneko.top:20004 迁到 git.nya.shirkneko.top:20003（旧地址
+# 全站 404，会导致 CI 掉回旧 GitHub 镜像，版本码变 35004-6）。GitHub 仅作兜底。
 for ksu_url in \
-    "https://github.com/SukiSU-Nova/SukiSU-Nova" \
-    "https://git.zako.shirkneko.top:20004/shirkneko/SukiSU"; do
+    "https://git.nya.shirkneko.top:20003/shirkneko/SukiSU" \
+    "https://github.com/SukiSU-Nova/SukiSU-Nova"; do
     if clone_ksu_repo "$ksu_url"; then
         echo "    KernelSU 已从 $ksu_url 克隆"
         KSU_CLONED=1
@@ -67,8 +71,16 @@ for ksu_url in \
 done
 [ "$KSU_CLONED" = "1" ] || { echo "!! KernelSU 克隆失败：2 个源 x 3 次全部失败"; exit 1; }
 
-curl -LSs "https://raw.githubusercontent.com/SukiSU-Nova/SukiSU-Nova/main/kernel/setup.sh" \
-    | bash -s "$KSU_BRANCH"
+SETUP_URLS=(
+    "https://git.nya.shirkneko.top:20003/shirkneko/SukiSU/raw/branch/main/kernel/setup.sh"
+    "https://codeberg.org/zako_nya/SukiSU/raw/branch/main/kernel/setup.sh"
+    "https://raw.githubusercontent.com/SukiSU-Nova/SukiSU-Nova/main/kernel/setup.sh"
+)
+for u in "${SETUP_URLS[@]}"; do
+    if curl -LSsf "$u" -o /tmp/ksu_setup.sh 2>/dev/null; then break; fi
+done
+[ -s /tmp/ksu_setup.sh ] || { echo "!! setup.sh 两个源都取不到"; exit 1; }
+bash /tmp/ksu_setup.sh "$KSU_BRANCH"
 
 echo "==> B symlink 换成实目录"
 # setup.sh 用 ln -s 链过去。打 SUSFS 补丁会污染上游仓库，而且 kbuild 在
@@ -94,17 +106,23 @@ root = sys.argv[1] + "/drivers/kernelsu"
 p = root + "/hook/syscall_hook_manager.c"
 s = open(p).read()
 if "ksu_syscall_hook_ready" not in s:
-    anchor = "void __init ksu_syscall_hook_manager_init(void)\n{"
-    assert s.count(anchor) == 1, "hook manager: init 锚点"
+    # 声明要放在第一个使用点之前：新版上游把 tracepoint 注册拆进了
+    # ksu_register_sys_enter()，位置在 ksu_syscall_hook_manager_init() 之前。
+    decl = "static void __init ksu_register_sys_enter(void)"
+    if s.count(decl) != 1:
+        decl = "void __init ksu_syscall_hook_manager_init(void)\n{"
+    assert s.count(decl) == 1, "hook manager: 声明插入锚点"
     s = s.replace(
-        anchor,
+        decl,
         "/* finasu: 供 supercall get_info 上报 hook 是否就绪 */\n"
-        "bool ksu_syscall_hook_ready = false;\n\n" + anchor,
+        "bool ksu_syscall_hook_ready = false;\n\n" + decl,
         1,
     )
-    ok = '        pr_info("hook_manager: sys_enter tracepoint registered\\n");'
-    assert s.count(ok) == 1, "hook manager: 注册成功日志锚点"
-    s = s.replace(ok, ok + "\n        ksu_syscall_hook_ready = true;", 1)
+    import re
+    m = re.search(r'(?m)^([ \t]*)pr_info\("hook_manager: sys_enter tracepoint registered\\n"\);$', s)
+    assert m, "hook manager: 注册成功日志锚点"
+    indent = m.group(1)
+    s = s[:m.end()] + "\n" + indent + "ksu_syscall_hook_ready = true;" + s[m.end():]
     open(p, "w").write(s)
     print("    hook manager: ready 标记已加")
 
@@ -254,11 +272,18 @@ echo "==> G-ver 版本码 = 30000 + 提交数 + 996（上游现行口径，不�
 # GitHub 是重写过的导出，同一个 ref 数量不同（v3.0.0 = 4001 vs 4004，main = 4008 vs 4097），
 # 拿 GitHub 数会差几十，版本码就对不上管理器。所以这里直接查 gitea 的 X-Total-Count。
 # 实测：v3.0.0 → 4004 → 35000（官方 Release 35000-6）
-#       main   → 4097 → 35093（当天 manager-ci 35093）
+#       2026-12-17 main → 4196 → 35192（当日 manager-ci 35192-7）
+#       2026-12-18 main → 4200 → 35196（当日 manager-ci 35196-7）
 # 换 tag / 换分支时数字自动跟着变，不是常量。
-KSU_COUNT=$(curl -sk --max-time 25 --retry 3 -D - -o /dev/null \
-    "https://git.zako.shirkneko.top:20004/api/v1/repos/shirkneko/SukiSU/commits?sha=${KSU_BRANCH}&limit=1" \
-    2>/dev/null | tr -d '\r' | sed -n 's/^[Xx]-[Tt]otal-[Cc]ount:[[:space:]]*\([0-9]*\).*/\1/p' | head -1)
+KSU_COUNT=""
+for api_base in \
+    "https://git.nya.shirkneko.top:20003/api/v1/repos/shirkneko/SukiSU" \
+    "https://git.zako.shirkneko.top:20004/api/v1/repos/shirkneko/SukiSU"; do
+    KSU_COUNT=$(curl -sk --max-time 25 --retry 2 -D - -o /dev/null \
+        "${api_base}/commits?sha=${KSU_BRANCH}&limit=1" \
+        2>/dev/null | tr -d '\r' | sed -n 's/^[Xx]-[Tt]otal-[Cc]ount:[[:space:]]*\([0-9]*\).*/\1/p' | head -1)
+    [ -n "${KSU_COUNT:-}" ] && break
+done
 if [ -z "${KSU_COUNT:-}" ]; then
     # 兜底：补全历史后数本地提交（GitHub 历史与 gitea 不一致，可能偏小）
     git -C "$SRC/KernelSU" fetch --unshallow --tags -q 2>/dev/null || true
@@ -270,386 +295,26 @@ KSU_VER=$((30000 + KSU_COUNT + 996))
 echo "    KSU 版本码 = 30000 + ${KSU_COUNT} + 996 = ${KSU_VER}（ref=${KSU_BRANCH}）"
 sed -i "s|^KSU_VERSION     := .*|KSU_VERSION     := ${KSU_VER}|" "$SRC/drivers/kernelsu/Kbuild"
 grep -n '^KSU_VERSION' "$SRC/drivers/kernelsu/Kbuild"
+
+# 主仓库 Kbuild 解析时会 curl gitea API 取版本号（KSU_RELEASE_VER /
+# RELEASE_COMMITS），上游 CURL_BIN 没有任何超时 —— runner 到自建 gitea 的
+# 连接偶发挂起时整个编译会无限卡死（#221 停在 AR built-in.a 之后 30+ 分钟）。
+# 这里给 CURL_BIN 加超时：取不到时 LOCAL_COUNT 回退本地 git count（同一个数），
+# 版本码不受影响。另外 Kbuild 解析时若 .git/shallow 残留还会再跑一次
+# fetch --unshallow（同样无超时），G-ver 上面已经 unshallow 过，直接 neutralize。
+sed -i 's|^CURL_BIN := .*|CURL_BIN := /usr/bin/env PATH="$$PATH":/usr/bin:/usr/local/bin curl --connect-timeout 10 --max-time 30|' \
+    "$SRC/drivers/kernelsu/Kbuild"
+sed -i 's|&& $(GIT_BIN) fetch --unshallow 2>/dev/null)|\&\& true)|' \
+    "$SRC/drivers/kernelsu/Kbuild"
+grep -nE '^CURL_BIN|fetch --unshallow' "$SRC/drivers/kernelsu/Kbuild" | head -3
 # B 步骤 cp -aL 之后 drivers/kernelsu 是实目录，Kbuild 里 $(KSU_SRC)/../.git 的判断要这个指针
 if [ ! -e "$SRC/drivers/.git" ] && [ -e "$SRC/KernelSU/.git" ]; then
     ln -s "$SRC/KernelSU/.git" "$SRC/drivers/.git"
     echo "    drivers/.git -> $SRC/KernelSU/.git"
 fi
 
-echo "==> G2 让 KSU 的 selinux_hide 不再运行期改 write_op[]"
-# ksu_selinux_hide_enable() 会往 selinuxfs 的 write_op[] 里塞函数指针，
-# 而那是个 const 数组（.rodata）。module 模式下 ksu_patch_text 一律 EFAULT(-14)，
-# 只能退到 kprobe；built-in 模式下这次写入会落到只读数据上，轻则无效重则写坏
-# 相邻字段 —— 打开开关后开机即崩就是这个位置。
-# 而 SUSFS 的补丁已经在编译期把 sel_write_context / sel_write_access /
-# setprocattr 全部换成了 handle_* 包装，运行期这笔 patch 纯属重复劳动。
-python3 - "$SRC/drivers/kernelsu/feature/selinux_hide.c" <<'PYEOF'
-import sys
-p = sys.argv[1]
-s = open(p).read()
-needle = """    if (!backup_sepolicy) {
-        pr_err("no backup sepolicy available, please save feature and reboot to retry!\\n");
-        return -EAGAIN;
-    }
-"""
-assert s.count(needle) == 1, "selinux_hide.c 里找不到 backup_sepolicy 检查"
-patch = needle + """
-#ifdef CONFIG_KSU_SUSFS
-    /* SUSFS 在编译期已经接管 sel_write_context / sel_write_access / setprocattr，
-       这里不能再去改 const 的 write_op[]，否则 built-in 下写坏只读页 → 开机崩溃。
-       只保留 backup sepolicy 与 fake status，running 由 feature_set 置位。 */
-    ksu_selinux_hide_keep_backup = true;
-    pr_info("selinux_hide: CONFIG_KSU_SUSFS=y, skip runtime hooks (compile-time wrappers)\\n");
-    return 0;
-#endif
-"""
-open(p, "w").write(s.replace(needle, patch, 1))
-print("    selinux_hide.c: 已插入 CONFIG_KSU_SUSFS 早退分支")
-PYEOF
-
-echo "==> G3 fake status 改成按需初始化（不再看 static key）"
-# KSU 的 fake_status 初始化有两处时机陷阱：
-#   1) second_stage 阶段 policy 可能还没 enforce，initialize_fake_status() 直接跳过；
-#   2) 紧接着 handle_post_fs_data() 会把 fake_status_initialize_key 关掉，
-#      于是 selinuxfs 里那段「key 开着才初始化」的代码永远不再执行。
-# 结果是：开关显示 enabled，但 fake_status 始终是 NULL，隐藏静默失效。
-python3 - "$SRC/security/selinux/selinuxfs.c" <<'PYEOF'
-import sys
-p = sys.argv[1]
-s = open(p).read()
-
-old_head = """\tstruct page    *status = selinux_kernel_status_page();
-
-#ifdef CONFIG_KSU_SUSFS
-\tif (likely(current_uid().val >= 10000 && ksu_selinux_hide_running)) {"""
-new_head = """\tstruct page    *status = selinux_kernel_status_page();
-
-#ifdef CONFIG_KSU_SUSFS
-\t/* 按需初始化：不依赖 second_stage 的时机，也不看 static key。
-\t   首次打开 status 时 status_page 已经存在，正好是分配 fake 页的时机。 */
-\tif (!fake_status)
-\t\tinitialize_fake_status();
-\tif (likely(current_uid().val >= 10000 && ksu_selinux_hide_running)) {"""
-assert s.count(old_head) == 1, "status open 头部没匹配上"
-s = s.replace(old_head, new_head, 1)
-
-old_key = """
-#ifdef CONFIG_KSU_SUSFS
-\tif (static_branch_unlikely(&fake_status_initialize_key)) {
-\t\tif (!fake_status)
-\t\t\tinitialize_fake_status();
-\t}
-#endif // #ifdef CONFIG_KSU_SUSFS
-"""
-assert s.count(old_key) == 1, "static key 初始化块没匹配上"
-s = s.replace(old_key, "\n", 1)
-
-open(p, "w").write(s)
-print("    selinuxfs.c: fake status 改为按需初始化")
-PYEOF
-
-echo "==> G4 编译期接入官方 selinux_hide 的 context/access 实现"
-# 官方 ksu_selinux_hide_enable() 的本质是把 write_op[SEL_CONTEXT]/[SEL_ACCESS] 等
-# 函数指针在运行期换成 my_write_context / my_write_access（查 backup_sepolicy）。
-# built-in 下这些槽位在 .rodata，ksu_patch_text 运行期改写会写坏只读页 → 开机崩；
-# G2 早退虽然止住了崩溃，却把官方隐藏一起关掉了，而 SUSFS 编译期包装查的是
-# 实时策略（含 ksu_file），所以检测软件照样报。
-# 这里在编译期就把这两个包装接到官方实现的同一条策略路径上：
-#   - 不改 write_op[] 的指向（仍是 handle_sel_write_*，带 uid/running 判断）
-#   - selinuxfs.c 内只替换两处函数调用，改为 KSU 导出的 backup 策略 wrapper
-#   - 不新增运行期 hook、不挂 kprobe、不写任何只读数据
-SH="$SRC/drivers/kernelsu/feature/selinux_hide.c"
-SF="$SRC/security/selinux/selinuxfs.c"
-python3 - "$SH" "$SF" <<'PYEOF'
-import sys
-sh, sf = sys.argv[1], sys.argv[2]
-
-# --- 1) KSU 侧：保住 backup_sepolicy，并暴露官方 app-uid 分支 ---
-s = open(sh).read()
-old = "static bool ksu_selinux_hide_keep_backup __read_mostly = false;"
-assert s.count(old) == 1, "keep_backup 声明没匹配上"
-s = s.replace(old, "static bool ksu_selinux_hide_keep_backup __read_mostly = true;", 1)
-
-wrappers = r"""
-/* ---- 编译期 SELinux 隐藏入口（CONFIG_KSU_SUSFS=y）------------------------
- * built-in 下 write_op[] 在编译期就指向 handle_sel_write_*，运行期不 patch
- * 任何只读数据，也不挂 kprobe。这里把官方 my_write_context / my_write_access
- * 的 app-uid 分支原样暴露出来，策略源同为 backup_sepolicy（原厂策略）。
- * ------------------------------------------------------------------------ */
-int ksu_backup_context_to_sid(const char *scontext, u32 scontext_len, u32 *sid)
-{
-    if (!backup_sepolicy)
-        return -EINVAL;
-    return security_context_to_sid_with_policy(backup_sepolicy, scontext,
-                                                scontext_len, sid,
-                                                SECSID_NULL, GFP_KERNEL,
-                                                NULL, NULL);
-}
-
-int ksu_backup_sid_to_context(u32 sid, char **scontext, u32 *scontext_len)
-{
-    if (!backup_sepolicy)
-        return -EINVAL;
-    return security_sid_to_context_with_policy(backup_sepolicy, sid,
-                                                scontext, scontext_len);
-}
-
-void ksu_backup_compute_av(u32 ssid, u32 tsid, u16 tclass,
-                           struct av_decision *avd)
-{
-    if (!backup_sepolicy) {
-        memset(avd, 0, sizeof(*avd));
-        return;
-    }
-    security_compute_av_user_with_policy(backup_sepolicy, ssid, tsid,
-                                          tclass, avd);
-}
-"""
-assert "int ksu_backup_context_to_sid(" not in s, "wrapper 已存在"
-s = s.rstrip() + "\n" + wrappers
-open(sh, "w").write(s)
-print("    selinux_hide.c: 3 个 backup wrapper + keep_backup 初值")
-
-# --- 2) selinuxfs.c：extern 与两处调用换成官方 backup 策略路径 ---
-t = open(sf).read()
-
-old_ext = "extern int susfs_security_context_to_sid(const char *scontext, u32 scontext_len, u32 *sid, gfp_t gfp);"
-new_ext = """extern int ksu_backup_context_to_sid(const char *scontext, u32 scontext_len, u32 *sid);
-extern int ksu_backup_sid_to_context(u32 sid, char **scontext, u32 *scontext_len);
-extern void ksu_backup_compute_av(u32 ssid, u32 tsid, u16 tclass, struct av_decision *avd);"""
-assert t.count(old_ext) == 1, "selinuxfs.c extern 声明没匹配上"
-t = t.replace(old_ext, new_ext, 1)
-
-old_ctx = """\tlength = susfs_security_context_to_sid(buf, size, &sid, GFP_KERNEL);
-\tif (length)
-\t\tgoto out;
-
-\tlength = security_sid_to_context(sid, &canon, &len);"""
-new_ctx = """\t/* 官方 my_write_context 的 app-uid 分支：用原厂备份策略翻译 */
-\tlength = ksu_backup_context_to_sid(buf, size, &sid);
-\tif (length)
-\t\tgoto out;
-
-\tlength = ksu_backup_sid_to_context(sid, &canon, &len);"""
-assert t.count(old_ctx) == 1, "context 调用块没匹配上"
-t = t.replace(old_ctx, new_ctx, 1)
-
-old_acc = """\tlength = susfs_security_context_str_to_sid(scon, &ssid, GFP_KERNEL);
-\tif (length)
-\t\tgoto out;
-
-\tlength = susfs_security_context_str_to_sid(tcon, &tsid, GFP_KERNEL);
-\tif (length)
-\t\tgoto out;
-
-\tsusfs_security_compute_av_user(ssid, tsid, tclass, &avd);"""
-new_acc = """\t/* 官方 my_write_access 的 app-uid 分支：用原厂备份策略翻译 */
-\tlength = ksu_backup_context_to_sid(scon, strlen(scon), &ssid);
-\tif (length)
-\t\tgoto out;
-
-\tlength = ksu_backup_context_to_sid(tcon, strlen(tcon), &tsid);
-\tif (length)
-\t\tgoto out;
-
-\tksu_backup_compute_av(ssid, tsid, tclass, &avd);
-\tavd.seqno = 1;"""
-assert t.count(old_acc) == 1, "access 调用块没匹配上"
-t = t.replace(old_acc, new_acc, 1)
-
-open(sf, "w").write(t)
-print("    selinuxfs.c: context/access 已切到 backup_sepolicy 路径")
-PYEOF
-
-echo "==> G5 把 setprocattr 接回官方 #3981 侧信道修复"
-# Maple 检测项「重要: 策略属性写入特征 / kernelsu_traits_count:1」定位到
-# setprocattr（写 /proc/self/attr/current）的侧信道：检测软件写一个 context，
-# 比较返回行为判定 live policy 是否被 KSU 改过。
-# 上游 2026-11-09 的 c836ea2c（#3981）正是修它：my_setprocattr 先用
-# security_context_to_sid_live() 校验，只有遇到 ksu 新增 type（-EAGAIN，stale
-# type mark）才 dual parse 查 backup_sepolicy —— 写原厂 context 时行为与真机一致。
-# 但 G2 早退跳过了 ksu_lsm_hook(&selinux_setprocattr_hook)，my_setprocattr
-# 只是编进内核、从未挂上；app 的写入落到 SUSFS 的 susfs_selinux_setprocattr
-# （无 live-parse 修复）→ 侧信道暴露。LKM ko 能过检测，是因为它完整跑了
-# enable()（ko 里有 "selinux_setprocattr_hook err ... try kprobe" 与
-# "ksu hide kprobe fallback active"），my_setprocattr 真挂上了。
-# 和 G4 同一手法：编译期导出 wrapper 指向 my_setprocattr，把 SUSFS 的
-# handle_selinux_setprocattr 的 app-uid 分支改调它。不挂 kprobe、不改
-# write_op[]、不写只读数据、不新增功能，只是让官方已有实现真正生效。
-SH="$SRC/drivers/kernelsu/feature/selinux_hide.c"
-HK="$SRC/security/selinux/hooks.c"
-python3 - "$SH" "$HK" <<'PYEOF'
-import sys
-sh, hk = sys.argv[1], sys.argv[2]
-
-# --- 1) selinux_hide.c: 导出 wrapper 指向官方 my_setprocattr ---
-s = open(sh).read()
-assert "my_setprocattr(" in s, "selinux_hide.c 里找不到 my_setprocattr"
-assert "int ksu_backup_setprocattr(" not in s, "ksu_backup_setprocattr 已存在"
-g5 = r"""
-/* ---- 编译期 setprocattr 入口（CONFIG_KSU_SUSFS=y, G5 / 上游 #3981）---------
- * built-in + G2 早退下 ksu_lsm_hook(selinux_setprocattr_hook) 从未注册，
- * 含 #3981 修复的 my_setprocattr 是死代码。这里编译期导出同一实现给
- * SUSFS 的 handle_selinux_setprocattr 在 app-uid 分支调用，堵住「策略属性
- * 写入」侧信道。两个 goto call_orig 分支（uid<10000 / name!="current"）
- * 因 handle 的前置判断而不会走到，不触碰未注册的 .original。
- * ------------------------------------------------------------------------ */
-int ksu_backup_setprocattr(const char *name, void *value, size_t size)
-{
-    return my_setprocattr(name, value, size);
-}
-"""
-s = s.rstrip() + "\n" + g5
-open(sh, "w").write(s)
-print("    selinux_hide.c: 导出 ksu_backup_setprocattr -> my_setprocattr")
-
-# --- 2) hooks.c: handle 的 app-uid 分支从 SUSFS 实现改到官方 wrapper ---
-t = open(hk).read()
-old_decl = "static int handle_selinux_setprocattr(const char *name, void *value, size_t size)"
-new_decl = "extern int ksu_backup_setprocattr(const char *name, void *value, size_t size);\n\n" + old_decl
-assert t.count(old_decl) == 1, f"handle_selinux_setprocattr 定义没匹配上: {t.count(old_decl)}"
-t = t.replace(old_decl, new_decl, 1)
-
-old_call = "return susfs_selinux_setprocattr(name, value, size);"
-assert t.count(old_call) == 1, f"setprocattr 调用没匹配上: {t.count(old_call)}"
-t = t.replace(old_call, "return ksu_backup_setprocattr(name, value, size);", 1)
-
-# 换成官方 wrapper 后，SUSFS 这两个 static 函数变成死代码；
-# 项目开 -Werror,-Wunused-function，必须标记为 maybe_unused 才能编过。
-# lsm_setattr 的唯一调用者就是 setprocattr，会被连带架空，两个都要标。
-for susfs_def in [
-    "static int susfs_selinux_setprocattr(const char *name, void *value, size_t size)",
-    "static int susfs_selinux_lsm_setattr(u64 attr, void *value, size_t size)",
-]:
-    assert t.count(susfs_def) == 1, f"未找到 SUSFS 定义: {susfs_def}"
-    t = t.replace(susfs_def, susfs_def.replace("static int", "static __maybe_unused int"), 1)
-
-open(hk, "w").write(t)
-print("    hooks.c: setprocattr app-uid 分支切到官方 #3981 修复")
-PYEOF
-
-echo "==> G6 把 inode_setxattr 接回官方 #3996 侧信道修复（G2 早退最后一处遗漏）"
-# enable() 的第 6 类动作 ksu_lsm_hook(&selinux_inode_setxattr_hook) 被 G2 早退跳过，
-# 官方 my_inode_setxattr（上游 5b6262e8 / #3996，11-14）同样只是编进内核、从未挂上。
-# 它和 setprocattr 是同类 live-parse 侧信道：app 写文件 security.selinux label 时，
-# my_inode_setxattr 先 security_context_to_sid_live() 校验、ksu 新 type 才查 backup，
-# 写原厂 context 时行为与真机一致。缺了它，检测软件写文件 label 即可探知 live policy
-# 被改。LKM ko 完整跑了 enable() 所以挂上了，故不过检测。
-#
-# 难点：my_inode_setxattr 用到两个运行期 kallsyms 解析的原函数指针
-# （inode_doinit_with_dentry_fn / selinux_inode_setxattr_hook.original），G2 早退把
-# selinux_hide_init_setxattr() 也跳过了 → 这俩是 NULL，直接调会崩。
-# 解法：编译期导出 wrapper，内部首次调用时 lazy 补跑官方 selinux_hide_init_setxattr()
-# 把指针解析好（该函数在 built-in 下 superblock_init 是 no-op stub，安全），再转调官方
-# my_inode_setxattr。hooks.c 侧编译期新增 handle + 替换 LSM_HOOK_INIT 挂载点，
-# app-uid + security.selinux 走 wrapper，其余走原生 selinux_inode_setxattr。
-# 全程零 kprobe、不改 write_op[]、不写只读数据、不新增功能，只是让官方已有实现生效。
-SH="$SRC/drivers/kernelsu/feature/selinux_hide.c"
-HK="$SRC/security/selinux/hooks.c"
-python3 - "$SH" "$HK" <<'PYEOF'
-import sys
-sh, hk = sys.argv[1], sys.argv[2]
-
-# --- 1) selinux_hide.c: 导出 wrapper（lazy 初始化原函数指针 -> 官方 my_inode_setxattr）---
-s = open(sh).read()
-assert "int ksu_backup_inode_setxattr(" not in s, "ksu_backup_inode_setxattr 已存在"
-assert s.count("static int selinux_hide_init_setxattr()") == 1, "init_setxattr 没匹配上"
-g6 = r"""
-/* ---- 编译期 inode_setxattr 入口（CONFIG_KSU_SUSFS=y, G6 / 上游 #3996）--------
- * built-in + G2 早退下 ksu_lsm_hook(selinux_inode_setxattr_hook) 从未注册，
- * 含 live-parse 修复的 my_inode_setxattr 是死代码。这里编译期导出同一实现给
- * hooks.c 的 handle_selinux_inode_setxattr 在 app-uid 分支调用，堵住文件 label
- * 写入侧信道。my_inode_setxattr 依赖两个 kallsyms 解析的原函数指针，G2 早退
- * 跳过了 selinux_hide_init_setxattr() 故为 NULL —— 首次进入时 lazy 补跑官方
- * 初始化（built-in 下 superblock_init 是 no-op stub）解析好再转调。
- * ------------------------------------------------------------------------ */
-static bool ksu_backup_inode_setxattr_ready __read_mostly = false;
-int ksu_backup_inode_setxattr(void *idmap, struct dentry *dentry, const char *name,
-                              const void *value, size_t size, int flags)
-{
-    if (likely(!ksu_backup_inode_setxattr_ready)) {
-        if (selinux_hide_init_setxattr())
-            return -ENOENT;   /* 原函数指针解析失败：不接管，交回调用方走原生 */
-        WRITE_ONCE(ksu_backup_inode_setxattr_ready, true);
-    }
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
-    return my_inode_setxattr((struct mnt_idmap *)idmap, dentry, name, value, size, flags);
-#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
-    return my_inode_setxattr((struct user_namespace *)idmap, dentry, name, value, size, flags);
-#else
-    return my_inode_setxattr(dentry, name, value, size, flags);
-#endif
-}
-"""
-s = s.rstrip() + "\n" + g6
-open(sh, "w").write(s)
-print("    selinux_hide.c: 导出 ksu_backup_inode_setxattr -> my_inode_setxattr (lazy init)")
-
-# --- 2) hooks.c: 新增 handle + 替换 inode_setxattr 挂载点 ---
-t = open(hk).read()
-anchor = "/* ---- G6: inode_setxattr 编译期 handle（CONFIG_KSU_SUSFS）---- */"
-assert anchor not in t, "G6 handle 已存在"
-
-# handle 插在 selinux_hooks[] 定义之前（用挂载点所在行做锚）
-mount = "\tLSM_HOOK_INIT(inode_setxattr, selinux_inode_setxattr),"
-assert t.count(mount) == 1, f"inode_setxattr 挂载点没匹配上: {t.count(mount)}"
-
-handle = r"""/* G6: hooks.c 未直接 include linux/version.h，这里显式补上，
-   否则下面的 LINUX_VERSION_CODE/KERNEL_VERSION 在 -Werror,-Wundef 下报未定义 */
-#include <linux/version.h>
-
-extern int ksu_backup_inode_setxattr(void *idmap, struct dentry *dentry, const char *name,
-                                      const void *value, size_t size, int flags);
-
-/* G6: app-uid 写 security.selinux 时走官方 #3996 live-parse 修复；
-   解析失败(-ENOENT)或非 app/非 SELinux xattr 则回落原生。
-   签名必须与 LSM_HOOK_INIT(inode_setxattr) 的函数指针类型完全一致。 */
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
-static int handle_selinux_inode_setxattr(struct mnt_idmap *idmap, struct dentry *dentry, const char *name,
-                                         const void *value, size_t size, int flags)
-#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
-static int handle_selinux_inode_setxattr(struct user_namespace *idmap, struct dentry *dentry, const char *name,
-                                         const void *value, size_t size, int flags)
-#else
-static int handle_selinux_inode_setxattr(struct dentry *dentry, const char *name,
-                                         const void *value, size_t size, int flags)
-#endif
-{
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
-    void *vidmap = idmap;
-#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
-    void *vidmap = idmap;
-#endif
-    if (likely(current_uid().val >= 10000 && ksu_selinux_hide_running &&
-               !strcmp(name, XATTR_NAME_SELINUX))) {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
-        int rc = ksu_backup_inode_setxattr(vidmap, dentry, name, value, size, flags);
-#else
-        int rc = ksu_backup_inode_setxattr(NULL, dentry, name, value, size, flags);
-#endif
-        if (rc != -ENOENT)
-            return rc;
-    }
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
-    return selinux_inode_setxattr(idmap, dentry, name, value, size, flags);
-#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
-    return selinux_inode_setxattr(idmap, dentry, name, value, size, flags);
-#else
-    return selinux_inode_setxattr(dentry, name, value, size, flags);
-#endif
-}
-
-"""
-# 插到 static struct security_hook_list selinux_hooks[] 之前
-hk_anchor = "static struct security_hook_list selinux_hooks[]"
-assert t.count(hk_anchor) == 1, "selinux_hooks[] 定义没匹配上"
-t = t.replace(hk_anchor, handle + hk_anchor, 1)
-
-# 替换挂载点
-t = t.replace(mount, "\tLSM_HOOK_INIT(inode_setxattr, handle_selinux_inode_setxattr),", 1)
-open(hk, "w").write(t)
-print("    hooks.c: inode_setxattr 挂载点切到 G6 handle")
-PYEOF
+echo "==> G2~G6 编译期接入 builtin SELinux 隐藏策略（共享脚本，finasu/sukisu 同款）"
+bash "$HERE/ci/selinux_hide_builtin.sh" "$SRC" "$HERE"
 
 if [ "${SUSFS_UPSTREAM:-0}" = "1" ]; then
     echo "==> [upstream-align] 官方 SUSFS 移植（vendor + 官方补丁 + 6.18 适配）"
@@ -1713,7 +1378,7 @@ PYEOF
 
 fi
 
-# built-in nomount：两个变体都编入（CONFIG_NOMOUNT=y，Kconfig default y）
+# built-in nomount（ci 分支实验：两个变体都编入，CONFIG_NOMOUNT=y）
 bash "$HERE/ci/integrate_nomount.sh" "$SRC"
 
 echo "==> H 集成完成"

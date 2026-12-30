@@ -27,12 +27,12 @@ jobs:
       # 由矩阵注入：sukisu=内核默认槽（SukiSU-Nova），finasu=FinaSU 本体 + 签名注入。
       # integrate.sh 检测到 finasu 会转交给 ci/integrate_finasu.sh。
       KSU_VARIANT: ${{ matrix.ksu_variant }}
-      # main 同步 SukiSU 官方 Release 版（tag v3.0.0，commit c60f21b9），
-      # 不再跟随 main 分支 HEAD（CI 滚动版）。main 与 ci 都已内建 nomount，
-      # 区别只在 KSU 版本来源（main=v3.0.0 / ci=main HEAD）与包名。
+      # main 同步 SukiSU 官方 Release 稳定版（tag v3.0.1，版本码 35203），
+      # 不跟随 main 分支 HEAD（CI 滚动版，由 ci 分支构建）。main 与 ci 的区别
+      # 只在 KSU 版本来源（main=v3.0.1 稳定 tag / ci=main HEAD）与产物包名。
       # 仅 sukisu job 生效：integrate.sh 用 ${KSU_BRANCH:-main} 传给 setup.sh checkout；
       # finasu job 走 integrate_finasu.sh，克隆 FinaSU 自己的仓库，不受此变量影响。
-      KSU_BRANCH: v3.0.0
+      KSU_BRANCH: v3.0.1
 
     steps:
       - uses: actions/checkout@v4
@@ -316,11 +316,11 @@ jobs:
             # finasu：包名带管理器版本号（取自 releases/latest 抓到的 tag），升级后自动跟随
             # ${MANAGER_TAG#v} 去掉前缀 v：finasu1.6.4
             FINASU_VER="${MANAGER_TAG#v}"
-            AK3_NAME="ak3-xring-o1-6.18-finasu${FINASU_VER}-susfs2.4-nomount2.3.1-gki553682993.zip"
+            AK3_NAME="ak3-xring-o1-6.18-finasu${FINASU_VER}-susfs2.4-nomount2.4.1-gki553682993.zip"
             sed -i 's|kernel.string=.*|kernel.string=xring-o1 6.18.21-abogki553682993 + SukiSU + SELinux Hide + susfs v2.4 (FinaSU manager)|' /tmp/ak3/anykernel.sh
           else
-            # sukisu：官方 Release 版，包名带 3.0
-            AK3_NAME="ak3-xring-o1-6.18-sukisu3.0-susfs2.4-nomount2.3.1-gki553682993.zip"
+            # sukisu：官方稳定版，包名带 3.0 与 nomount 版本
+            AK3_NAME="ak3-xring-o1-6.18-sukisu3.0-susfs2.4-nomount2.4.1-gki553682993.zip"
             sed -i 's|kernel.string=.*|kernel.string=xring-o1 6.18.21-abogki553682993 + SukiSU + SELinux Hide + susfs v2.4|' /tmp/ak3/anykernel.sh
           fi
 
